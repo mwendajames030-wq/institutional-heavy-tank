@@ -1,0 +1,174 @@
+"""
+config.py
+=========
+Central configuration for the Institutional Heavy Tank trading system.
+
+Design notes
+------------
+* All secrets come from the environment (`.env` via python-dotenv). Nothing is
+  hard-coded at import time and nothing is written to disk.
+* Every tunable lives on a frozen dataclass so a running process cannot mutate
+  its own risk envelope by accident.
+* Session / kill-zone windows are expressed in UTC. Prop-desk execution favours
+  the London open and the New York overlap because that is when liquidity is
+  deepest and stop-runs are most reliable.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from datetime import time
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Load .env from the project root if present. Silent if it is missing.
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+
+def _env(key: str, default: str | None = None) -> str | None:
+    val = os.getenv(key)
+    return val if val not in (None, "") else default
+
+
+def _env_bool(key: str, default: bool = False) -> bool:
+    raw = os.getenv(key)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(key: str, default: float) -> float:
+    try:
+        return float(os.getenv(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# --------------------------------------------------------------------------- #
+#  Kill zones (UTC). A "kill zone" is the high-liquidity window a prop desk
+#  actually trades; outside it the tank idles instead of donating spread.
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class Session:
+    name: str
+    start: time
+    end: time
+
+
+KILL_ZONES: tuple[Session, ...] = (
+    Session("London Open", time(7, 0), time(10, 0)),
+    Session("New York AM", time(12, 0), time(15, 0)),
+    Session("London/NY Overlap", time(12, 0), time(16, 0)),
+)
+
+
+@dataclass(frozen=True)
+class RiskConfig:
+    """Position-level risk envelope."""
+
+    max_risk_per_trade: float = 0.005      # 0.5% of equity per idea
+    max_daily_loss: float = 0.02           # halt after -2% on the day
+    max_open_positions: int = 3
+    atr_period: int = 14
+    atr_sl_buffer: float = 0.25            # SL placed 0.25*ATR beyond the sweep wick
+    min_rr: float = 2.0                    # reject setups below 1:2
+    tp_ratios: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0)  # multi-tier ladder
+    tp_weights: tuple[float, ...] = (0.40, 0.30, 0.20, 0.10)  # partials per tier
+
+
+@dataclass(frozen=True)
+class ScannerConfig:
+    swing_lookback: int = 5                # fractal swing window each side
+    eq_tolerance_pct: float = 0.1          # equal highs/lows tolerance (% of price)
+    fvg_min_atr: float = 0.15              # FVG must exceed this * ATR
+    ob_displacement_atr: float = 1.2       # displacement leg for an order block
+    sweep_lookback: int = 20               # bars to search for the swept level
+    vp_bins: int = 50                      # volume-profile resolution
+
+
+@dataclass(frozen=True)
+class TelegramConfig:
+    token: str | None
+    chat_id: str | None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.token and self.chat_id)
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    openai_key: str | None
+    openai_model: str
+    ollama_base_url: str
+    ollama_model: str
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.openai_key) or bool(self.ollama_base_url)
+
+
+@dataclass(frozen=True)
+class Settings:
+    # instrument basket
+    symbols: tuple[str, ...] = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
+    macro_symbols: tuple[str, ...] = ("DXY", "US10Y")
+    timeframe: str = "15m"
+    bars: int = 300
+
+    risk: RiskConfig = field(default_factory=RiskConfig)
+    scanner: ScannerConfig = field(default_factory=ScannerConfig)
+    telegram: TelegramConfig = field(default_factory=TelegramConfig)
+    llm: LLMConfig = field(default_factory=LLMConfig)
+
+    account_balance: float = 10_000.0
+    dry_run: bool = True
+    sqlite_path: str = "heavy_tank.db"
+    biquote_base_url: str = "https://biquote.io"
+
+    # MT5 credentials (optional; empty strings on non-Windows hosts)
+    mt5_login: int | None = None
+    mt5_password: str | None = None
+    mt5_server: str | None = None
+    mt5_path: str | None = None
+
+
+def load_settings() -> Settings:
+    """Build an immutable Settings object from the current environment."""
+    login_raw = _env("MT5_LOGIN")
+    try:
+        mt5_login = int(login_raw) if login_raw else None
+    except ValueError:
+        mt5_login = None
+
+    risk = RiskConfig(
+        max_risk_per_trade=_env_float("MAX_RISK_PER_TRADE", RiskConfig.max_risk_per_trade),
+        max_daily_loss=_env_float("MAX_DAILY_LOSS", RiskConfig.max_daily_loss),
+    )
+
+    return Settings(
+        risk=risk,
+        telegram=TelegramConfig(
+            token=_env("TELEGRAM_BOT_TOKEN"),
+            chat_id=_env("TELEGRAM_CHAT_ID"),
+        ),
+        llm=LLMConfig(
+            openai_key=_env("OPENAI_API_KEY"),
+            openai_model=_env("OPENAI_MODEL", "gpt-4o-mini"),
+            ollama_base_url=_env("OLLAMA_BASE_URL", ""),
+            ollama_model=_env("OLLAMA_MODEL", "llama3.1"),
+        ),
+        account_balance=_env_float("ACCOUNT_BALANCE", 10_000.0),
+        dry_run=_env_bool("DRY_RUN", True),
+        sqlite_path=_env("SQLITE_PATH", "heavy_tank.db"),
+        biquote_base_url=_env("BIQUOTE_BASE_URL", "https://biquote.io"),
+        mt5_login=mt5_login,
+        mt5_password=_env("MT5_PASSWORD"),
+        mt5_server=_env("MT5_SERVER"),
+        mt5_path=_env("MT5_PATH"),
+    )
+
+
+settings = load_settings()

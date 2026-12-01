@@ -1,0 +1,23 @@
+# ---- Core data / math ----
+pandas>=2.0
+numpy>=1.26
+scikit-learn>=1.4
+ta>=0.11
+
+# ---- Online (incremental) machine learning ----
+river>=0.21
+
+# ---- LLM orchestration (optional at runtime; lazy-imported) ----
+langchain>=0.3
+langchain-community>=0.3
+openai>=1.40
+
+# ---- Market data / brokerage ----
+ccxt>=4.2          # crypto + multi-venue exchange access
+MetaTrader5>=5.0   # Windows only; imported lazily so Linux/macOS still boot
+yfinance>=0.2.40   # DXY / US10Y / OHLCV fallback (best-effort)
+
+# ---- I/O ----
+requests>=2.32
+python-telegram-bot>=21.0
+python-dotenv>=1.0

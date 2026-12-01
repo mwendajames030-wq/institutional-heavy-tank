@@ -1,0 +1,176 @@
+# Institutional Heavy Tank
+
+> AI-driven institutional forex trading system — SMC structure, order-flow
+> microstructure, multi-tier risk, and an LLM/macro veto, routed to Telegram.
+
+Heavy Tank is a **signal generation and risk engine**, not a blind bot. It scans
+for institutional footprints (liquidity sweeps, market-structure shifts, fair
+value gaps, order blocks), validates them against order-flow and macro
+correlation, sizes every idea to a hard 0.5% risk budget, and pushes a fully
+specified trade plan to Telegram. Live order placement is gated behind
+`DRY_RUN=false` and an MT5 broker connection.
+
+---
+
+## Architecture
+
+```
+                 ┌────────────┐
+   OHLCV  ──────▶│ data_feed  │◀── MT5 → biquote.io → yfinance (fallback chain)
+                 └─────┬──────┘
+                       ▼
+                 ┌────────────┐   swings · BOS/CHoCH · FVG · OB · sweeps · VP
+                 │  scanner   │──────────────────────────────────────────────┐
+                 └─────┬──────┘                                              │
+                       ▼                                                     │
+                 ┌────────────┐   BVC delta · CVD · absorption · iceberg     │
+                 │ order_flow │──────────────────────────────────────────────┤
+                 └─────┬──────┘                                              │
+                       ▼                                                     ▼
+                 ┌────────────┐   news veto · DXY/US10Y veto · River edge · LLM
+                 │  ai_brain  │──────────────────────────────────────────────┐
+                 └─────┬──────┘                                              │
+                       ▼                                                     │
+                 ┌────────────┐   ATR stop beyond sweep wick · 1:2/5/10/20    │
+                 │risk_manager│   runway to next pool · 0.5% position sizing  │
+                 └─────┬──────┘                                              │
+                       ▼                                                     ▼
+                 ┌─────────────────┐   ┌──────────┐   ┌──────────────┐
+                 │ telegram_notifier│──▶│ Telegram │   │ SQLite audit │
+                 └─────────────────┘   └──────────┘   └──────────────┘
+```
+
+### Module map
+
+| File | Responsibility |
+|---|---|
+| `config.py` | Immutable settings from env; kill zones, risk envelope, symbols. |
+| `data_feed.py` | OHLCV with graceful degradation: MT5 → biquote.io → yfinance. |
+| `scanner.py` | SMC detection + volume profile + confluence engine → `Setup`. |
+| `order_flow.py` | BVC delta, CVD, divergence, absorption, iceberg heuristic. |
+| `ai_brain.py` | News veto, DXY/US10Y correlation veto, River online edge, optional LLM. |
+| `risk_manager.py` | ATR stop, runway, multi-tier TPs, lot sizing → `TradePlan`. |
+| `telegram_notifier.py` | Formatted signal dispatch via Bot API (requests only). |
+| `main.py` | Kill-zone gate → scan → flow → veto → risk → signal → SQLite log. |
+
+---
+
+## Research notes (what informed the design)
+
+**Smart-Money-Concepts detection.** The SMC ecosystem in Python is fragmented
+(`smartmoneyconcepts`, `pyvsmc`, `smc-engine`, `ict-smc-detector`). The recurring
+correctness lessons drove this implementation:
+
+- *Confirm structure on close, not wick* — otherwise a stop-run is misread as a
+  break. Heavy Tank's `detect_structure` only breaks on a close beyond the
+  protected swing.
+- *Point-in-time swings only* — a fractal swing that needs future bars must not be
+  used before it is confirmed. `find_swings` returns confirmed indices.
+- *Mitigation matters* — an unmitigated FVG from 3 weeks ago is a different signal
+  from a fresh one. `Zone.mitigated` tracks first re-entry.
+
+**Order flow without tick data.** Retail forex rarely exposes aggressor-side
+ticks, so Heavy Tank uses **Bulk Volume Classification** (Easley, López de Prado
+& O'Hara, 2012): standardise each bar's return, map it through the normal CDF to
+estimate the buy fraction, and derive signed delta. This correlates ~0.85–0.95
+with true tick-rule delta on liquid intraday bars — sufficient for regime and
+divergence reading. Absorption = heavy volume + near-zero net delta + narrow
+body (passive side defending). An iceberg is modelled as repeated absorption in a
+tight band (a level refilling).
+
+**Volume profile.** POC / VAH / VAL with a 70% value area, used to enforce the
+"buy discount, sell premium" rule: longs are rejected above VAH, shorts below VAL.
+
+**Online learning.** [River](https://github.com/online-ml/river) provides
+incremental models (`learn_one` / `predict_proba_one`). The `OnlineEdgeModel`
+wraps a standardised logistic regression, predicts P(win) per setup, and updates
+on resolution — no retraining jobs.
+
+**Prop-desk execution rhythm.** Kill zones in UTC (London open 07–10, NY AM
+12–15, overlap 12–16) reflect when liquidity is deepest and liquidity sweeps are
+most reliable. Outside those windows the tank idles instead of paying spread for
+noise.
+
+**Macro feed.** DXY and US10Y are fetched best-effort (yfinance `DX-Y.NYB`,
+`^TNX`; biquote also serves `DXY`). Only their short-window % change is used, for
+the inverse-correlation veto.
+
+---
+
+## Quick start
+
+```bash
+git clone https://github.com/mwendajames030-wq/institutional-heavy-tank.git
+cd institutional-heavy-tank
+python -m venv .venv && source .venv/bin/activate
+
+# MetaTrader5 is Windows-only; on Linux/macOS install the rest:
+pip install pandas numpy scikit-learn river ta requests python-dotenv
+# optional: pip install langchain langchain-community openai yfinance
+
+cp .env.example .env        # fill TELEGRAM_*, OPENAI_*, MT5_*
+```
+
+### Run
+
+```bash
+# one pass, ignore kill zones (dev)
+python main.py --once --ignore-session --symbols EURUSD,XAUUSD --verbose
+
+# production loop, 5-minute cadence, kill-zone gated
+python main.py --loop --interval 300
+```
+
+### Configuration
+
+All knobs live in `config.py` and are overridable via `.env`:
+
+| Variable | Meaning |
+|---|---|
+| `DRY_RUN=true` | Emit signals only, never place live orders (default). |
+| `ACCOUNT_BALANCE` | Equity used for lot sizing when MT5 is absent. |
+| `MAX_RISK_PER_TRADE` | Fraction of equity risked per idea (default `0.005`). |
+| `MAX_DAILY_LOSS` | Daily circuit breaker (default `0.02`). |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Signal routing. |
+| `OPENAI_API_KEY` / `OLLAMA_BASE_URL` | LLM reviewer (optional). |
+
+---
+
+## Signal format
+
+```
+🟢 HEAVY TANK SIGNAL 🟢
+EURUSD  |  LONG  |  15m
+
+Entry:  1.08420
+Stop:   1.08100
+TP1:    1.09060
+TP2:    1.10020
+TP3:    1.11620
+TP4:    1.14820
+Lots:   0.42
+Risk:   0.50%
+Score:  85/100
+
+Sell-side liquidity swept at 1.0815; CHoCH bullish at 1.0850; price in discount zone ...
+```
+
+---
+
+## Safety model
+
+- **Hard risk cap.** Sizing is derived from stop distance × contract value; the
+  `validate_plan` gate rejects anything above `max_risk_per_trade`.
+- **Daily halt.** After `-max_daily_loss` the loop stops emitting and alerts.
+- **Deduplication.** Identical `(symbol, direction)` signals are suppressed for
+  60 minutes.
+- **Dry-run default.** `DRY_RUN=true` until explicitly disabled.
+- **Fault isolation.** A failure on one symbol is logged and the loop continues;
+  missing network/data yields an empty frame, never a crash.
+
+---
+
+## Disclaimer
+
+Trading carries substantial risk of loss. Heavy Tank is research and tooling; you
+are responsible for every order you place. Test on demo before anything else.
