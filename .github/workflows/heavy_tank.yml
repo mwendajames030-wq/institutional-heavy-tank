@@ -1,0 +1,47 @@
+name: Heavy Tank Signals
+
+on:
+  schedule:
+    # Every 5 minutes (GitHub's minimum granularity; runs can be slightly delayed).
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
+
+# Never let two passes overlap; the next scheduled run waits for the current one.
+concurrency:
+  group: heavy-tank-signals
+  cancel-in-progress: false
+
+jobs:
+  scan-and-signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      # Telegram routing (repo -> Settings -> Secrets and variables -> Actions).
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      # Optional LLM reviewer; empty key simply disables it.
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+      # Signals only. Flip to "false" only when you have a broker in the runner.
+      DRY_RUN: "true"
+      ACCOUNT_BALANCE: "10000"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # requirements.txt uses environment markers, so Windows-only MetaTrader5
+          # and Python>=3.11-only River are skipped automatically on this runner.
+          pip install -r requirements.txt
+
+      - name: Run Heavy Tank (single pass)
+        run: python main.py --once --verbose

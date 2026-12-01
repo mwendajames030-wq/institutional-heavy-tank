@@ -5,7 +5,9 @@ scikit-learn>=1.4
 ta>=0.11
 
 # ---- Online (incremental) machine learning ----
-river>=0.21
+# River 0.27 requires Python >= 3.11; on 3.10 it is skipped and the edge
+# model abstains (the deterministic confluence + macro rules still run).
+river>=0.21; python_version >= "3.11"
 
 # ---- LLM orchestration (optional at runtime; lazy-imported) ----
 langchain>=0.3
@@ -14,7 +16,7 @@ openai>=1.40
 
 # ---- Market data / brokerage ----
 ccxt>=4.2          # crypto + multi-venue exchange access
-MetaTrader5>=5.0   # Windows only; imported lazily so Linux/macOS still boot
+MetaTrader5>=5.0; sys_platform == "win32"   # Windows-only; imported lazily
 yfinance>=0.2.40   # DXY / US10Y / OHLCV fallback (best-effort)
 
 # ---- I/O ----
