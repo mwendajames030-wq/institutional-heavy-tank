@@ -2,27 +2,13 @@ name: Tank Status
 
 on:
   workflow_dispatch: {}
-  schedule:
-    - cron: "*/5 * * * *"
-
-permissions:
-  contents: read
-  actions: write
 
 concurrency:
   group: heavy-tank-status
   cancel-in-progress: true
 
 jobs:
-  schedule-dispatch:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Schedule probe
-        run: echo "STATUS_SCHEDULE_OK $(date -u +%FT%TZ)"
-
   status:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

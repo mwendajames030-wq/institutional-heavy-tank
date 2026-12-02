@@ -940,6 +940,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.test_signal:
         send_test_signal(cfg, store)
+        store.log_event("info", "Test signal complete")
+        store.close()
+        return 0
 
     def _sleep(seconds: int) -> None:
         for _ in range(max(1, seconds)):
@@ -967,7 +970,7 @@ def main(argv: list[str] | None = None) -> int:
                     dataclasses.replace(cfg, symbols=tuple(group)),
                     store,
                     engine,
-                    ignore_session=True,
+                    ignore_session=args.force_run,
                 )
                 gi += 1
                 if not stop["run"]:

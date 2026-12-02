@@ -1,32 +1,38 @@
 name: Heavy Tank Institutional
 
 on:
-  # cron: every 5 minutes (GitHub minimum)
+  # Watchdog. GitHub's scheduler can throttle */5 severely; the self-dispatch
+  # chain below is the primary heartbeat.
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       test_signal:
-        description: "Broadcast a JTECH confirmed-format preview"
+        description: "Broadcast a JTECH confirmed-format preview, then stop"
         type: boolean
         default: false
-      live:
-        description: "Continuous low-latency scanning (5h45 max)"
+      force:
+        description: "Bypass kill zones for this block"
         type: boolean
         default: false
+      chain:
+        description: "Dispatch the next live block when this one ends"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
+  actions: write
 
-# Never let two state-writing passes overlap.
+# One live block at a time. A newly queued block replaces the older pending one.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: heavy-tank-institutional
   cancel-in-progress: false
 
 jobs:
   scan-and-confirm:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 15
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -63,15 +69,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Scan and confirm pending signals
+      - name: Broadcast format preview
+        if: github.event.inputs.test_signal == 'true'
+        run: python main.py --test-signal --verbose
+
+      - name: Live block
+        if: github.event.inputs.test_signal != 'true'
         run: |
-          if [ "${{ github.event.inputs.live }}" = "true" ]; then
-            python main.py --live --interval 5 --group-size 8 --verbose
-          else
-            EXTRA=""
-            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then EXTRA="--force-run"; fi
-            if [ "${{ github.event.inputs.test_signal }}" = "true" ]; then EXTRA="$EXTRA --test-signal"; fi
-            python main.py --once --verbose $EXTRA
+          EXTRA=""
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then EXTRA="--force-run"; fi
+          set +e
+          timeout -k 30 240 python main.py --live --interval 5 --group-size 8 --verbose $EXTRA
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$code" -ne 124 ] && [ "$code" -ne 143 ]; then
+            exit "$code"
           fi
 
       - name: Persist state to git
@@ -87,3 +99,14 @@ jobs:
           fi
           git pull --rebase origin main
           git push origin main
+
+      - name: Dispatch next live block
+        if: success() && github.event.inputs.test_signal != 'true' && github.event.inputs.chain != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/main.yml/dispatches" \
+            -d '{"ref":"main","inputs":{"chain":"true"}}'
