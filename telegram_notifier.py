@@ -100,6 +100,7 @@ def send_trade_signal(
     hook: str | None = None,
     pattern: str | None = None,
     session_label: str | None = None,
+    confirmed_after_min: float | None = None,
 ) -> bool:
     """Format and dispatch the JTECH institutional signal."""
     tps = list(tps)
@@ -110,9 +111,7 @@ def send_trade_signal(
     dir_label = "BUY" if is_long else "SELL"
     dir_emoji = _DIRECTION_EMOJI.get(direction.lower(), "\u26AA")
 
-    hook_text = hook or (
-        "\U0001F525 INSTITUTIONAL ABSORPTION DETECTED. MASSIVE ASYMMETRIC SETUP."
-    )
+    hook_text = hook or "\U0001F525 ABSORPTION CONFIRMED AFTER 5M RETEST."
     insight = macro_insight or (
         "Aggressive flow absorbed into passive liquidity. VWAP and daily value "
         "area agree with the institutional bias."
@@ -120,7 +119,7 @@ def send_trade_signal(
     medals = ("\U0001F947", "\U0001F948", "\U0001F949", "\U0001F3C6")
 
     lines = [
-        "\u26A1\uFE0F <b>JTECH TRADING COMPANY</b> \u26A1\uFE0F",
+        "\u26A1 <b>JTECH INSTITUTIONAL CONFIRMED</b> \u26A1",
         "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",
         f"{_asset_emoji(symbol)} <b>{html.escape(_pretty(symbol))}</b>  \u2022  "
         f"{dir_emoji} <b>{dir_label}</b>  \u2022  {html.escape(tf)}",
@@ -128,6 +127,11 @@ def send_trade_signal(
     ]
     if session_label:
         lines.append(f"\U0001F552 <i>{_clean(session_label, 60)}</i>")
+    if confirmed_after_min is not None:
+        lines.append(
+            f"\u23F1 <b>CONFIRMED AFTER:</b> <code>{confirmed_after_min:.1f} min</code> "
+            "of absorption retest"
+        )
 
     lines += [
         "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",

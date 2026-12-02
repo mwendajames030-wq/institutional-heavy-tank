@@ -15,16 +15,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Restore tank state
-        uses: actions/cache@v4
-        with:
-          path: |
-            heavy_tank.db
-            adaptive_engine.pkl
-          key: heavy-tank-status-${{ github.run_id }}
-          restore-keys: |
-            heavy-tank-state-
-
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:

@@ -46,6 +46,16 @@ def main() -> int:
             report["trade_outcomes_total"] = conn.execute(
                 "SELECT COUNT(*) FROM trade_outcomes"
             ).fetchone()[0]
+            report["pending_signals"] = conn.execute(
+                "SELECT COUNT(*) FROM pending_signals WHERE status='PENDING'"
+            ).fetchone()[0]
+            report["pending_detail"] = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT id, ts_utc, symbol, direction, entry, extreme, status "
+                    "FROM pending_signals ORDER BY id DESC LIMIT 10"
+                )
+            ]
             report["last_signals"] = [
                 dict(row)
                 for row in conn.execute(

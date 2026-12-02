@@ -1,13 +1,12 @@
-name: Heavy Tank Signals
+name: Heavy Tank Institutional
 
 on:
   schedule:
-    # Every 5 minutes (GitHub's minimum granularity; runs can be slightly delayed).
     - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       test_signal:
-        description: "Broadcast a JTECH format test signal"
+        description: "Broadcast a JTECH confirmed-format preview"
         type: boolean
         default: false
       live:
@@ -15,43 +14,42 @@ on:
         type: boolean
         default: false
 
-# Never let two passes overlap; the next scheduled run waits for the current one.
+permissions:
+  contents: write
+
+# Never let two state-writing passes overlap.
 concurrency:
-  group: heavy-tank-signals
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  scan-and-signal:
+  scan-and-confirm:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
-      # Telegram routing (repo -> Settings -> Secrets and variables -> Actions).
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      # Optional LLM reviewer; empty key simply disables it.
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
       OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
-      # Signals only. Flip to "false" only when you have a broker in the runner.
       DRY_RUN: "true"
       ACCOUNT_BALANCE: "10000"
-      # Runway gate (R multiples). Raise for stricter trade selection.
       MIN_RR: "2.0"
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Restore tank state (dedupe + adaptive learning)
-        uses: actions/cache@v4
         with:
-          path: |
-            heavy_tank.db
-            adaptive_engine.pkl
-          # Unique key per run so the cache is written; restore-keys pulls the newest.
-          key: heavy-tank-state-${{ github.run_id }}
-          restore-keys: |
-            heavy-tank-state-
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull latest persisted state
+        run: |
+          git config user.name "jteth-bot"
+          git config user.email "jteth-bot@users.noreply.github.com"
+          git checkout -B main
+          git pull --rebase origin main
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -62,11 +60,9 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          # MetaTrader5 is Windows-only and skipped via an environment marker.
-          # River is mandatory here (Python 3.11), so a broken ML install fails loudly.
           pip install -r requirements.txt
 
-      - name: Run Heavy Tank
+      - name: Scan and confirm pending signals
         run: |
           if [ "${{ github.event.inputs.live }}" = "true" ]; then
             python main.py --live --interval 5 --group-size 8 --verbose
@@ -76,3 +72,17 @@ jobs:
             if [ "${{ github.event.inputs.test_signal }}" = "true" ]; then EXTRA="$EXTRA --test-signal"; fi
             python main.py --once --verbose $EXTRA
           fi
+
+      - name: Persist state to git
+        if: always()
+        run: |
+          git config user.name "jteth-bot"
+          git config user.email "jteth-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No state change to commit."
+          else
+            git commit -m "Automated state update [skip ci]"
+          fi
+          git pull --rebase origin main
+          git push origin main

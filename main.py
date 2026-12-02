@@ -95,6 +95,31 @@ CREATE TABLE IF NOT EXISTS trade_outcomes (
     notes       TEXT,
     FOREIGN KEY (signal_id) REFERENCES signals(id)
 );
+CREATE TABLE IF NOT EXISTS pending_signals (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_utc        TEXT NOT NULL,
+    symbol        TEXT NOT NULL,
+    direction     TEXT NOT NULL,
+    timeframe     TEXT NOT NULL,
+    entry         REAL NOT NULL,
+    stop_loss     REAL NOT NULL,
+    take_profits  TEXT NOT NULL,
+    tp_rrs        TEXT NOT NULL,
+    lots          REAL NOT NULL,
+    risk_pct      REAL NOT NULL,
+    score         INTEGER NOT NULL,
+    confidence    REAL NOT NULL,
+    reasoning     TEXT NOT NULL,
+    setup_type    TEXT,
+    features      TEXT,
+    extreme       REAL NOT NULL,
+    trigger_price REAL NOT NULL,
+    session_label TEXT,
+    insight       TEXT,
+    status        TEXT DEFAULT 'PENDING',
+    confirmed_ts  TEXT,
+    notes         TEXT
+);
 CREATE TABLE IF NOT EXISTS events (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_utc  TEXT NOT NULL,
@@ -184,6 +209,66 @@ class Store:
         )
         self.conn.commit()
         return int(cur.lastrowid)
+
+    # ---- pending absorption signals -------------------------------------- #
+    def log_pending(self, **kw) -> int:
+        cur = self.conn.execute(
+            """INSERT INTO pending_signals
+               (ts_utc, symbol, direction, timeframe, entry, stop_loss,
+                take_profits, tp_rrs, lots, risk_pct, score, confidence,
+                reasoning, setup_type, features, extreme, trigger_price,
+                session_label, insight, status)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'PENDING')""",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                kw["symbol"], kw["direction"], kw["timeframe"], kw["entry"],
+                kw["stop_loss"], json.dumps(kw["take_profits"]),
+                json.dumps(kw["tp_rrs"]), kw["lots"], kw["risk_pct"],
+                kw["score"], kw["confidence"], kw["reasoning"],
+                kw.get("setup_type") or "Institutional Absorption",
+                json.dumps(kw.get("features") or {}), kw["extreme"],
+                kw["trigger_price"], kw.get("session_label"),
+                kw.get("insight") or "",
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def pending_all(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM pending_signals WHERE status='PENDING' ORDER BY id"
+        ).fetchall()
+
+    def pending_for_symbol(self, symbol: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM pending_signals WHERE symbol=? AND status='PENDING' ORDER BY id",
+            (symbol,),
+        ).fetchall()
+
+    def resolve_pending(self, pending_id: int, status: str, notes: str = "") -> None:
+        stamp = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            """UPDATE pending_signals
+               SET status=?, confirmed_ts=?, notes=? WHERE id=?""",
+            (status, stamp, notes, pending_id),
+        )
+        self.conn.commit()
+
+    def was_recent_pending(self, symbol: str, direction: str, minutes: int = _SIGNAL_COOLDOWN_MIN) -> bool:
+        row = self.conn.execute(
+            """SELECT ts_utc FROM pending_signals
+               WHERE symbol=? AND direction=? AND status IN ('PENDING','CONFIRMED')
+               ORDER BY id DESC LIMIT 1""",
+            (symbol, direction),
+        ).fetchone()
+        if not row:
+            return False
+        try:
+            ts = datetime.fromisoformat(row["ts_utc"])
+        except ValueError:
+            return True
+        age = (datetime.now(timezone.utc) - ts).total_seconds() / 60.0
+        return age < minutes
 
     def log_outcome(
         self,
@@ -411,6 +496,161 @@ def resolve_open_signals(
 
 
 # --------------------------------------------------------------------------- #
+#  Pending absorption -> 5-minute confirmation
+# --------------------------------------------------------------------------- #
+PENDING_CONFIRM_MIN = 5.0
+PENDING_FAKEOUT_R = -0.5
+
+
+def _parse_ts(value: str):
+    try:
+        ts = pd.Timestamp(value)
+    except (TypeError, ValueError):
+        return None
+    return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
+
+
+def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run: bool) -> str:
+    """Confirm, discard, or wait on one pending absorption. Returns the action."""
+    created = _parse_ts(row["ts_utc"])
+    if created is None:
+        store.resolve_pending(int(row["id"]), "DISCARDED", "invalid timestamp")
+        return "discarded"
+
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    elapsed_min = (now - created).total_seconds() / 60.0
+    if elapsed_min < PENDING_CONFIRM_MIN:
+        return "waiting"
+
+    index = df.index
+    index_cmp = (
+        index.tz_convert("UTC").tz_localize(None)
+        if getattr(index, "tz", None) is not None
+        else pd.to_datetime(index, utc=True).tz_localize(None)
+    )
+    bars = df[index_cmp > created]
+    if bars.empty:
+        bars = df.tail(1)
+
+    long = row["direction"].lower() == "long"
+    extreme = float(row["extreme"])
+    if long:
+        breached = bool((bars["low"].astype(float) <= extreme).any())
+    else:
+        breached = bool((bars["high"].astype(float) >= extreme).any())
+
+    try:
+        features = json.loads(row["features"] or "{}")
+    except (TypeError, ValueError):
+        features = {}
+
+    if breached:
+        try:
+            engine.update(features, PENDING_FAKEOUT_R, symbol=row["symbol"])
+        except Exception as exc:  # noqa: BLE001
+            log.exception("%s: fakeout learning failed - %s", row["symbol"], exc)
+        store.log_outcome(
+            symbol=row["symbol"],
+            direction=row["direction"],
+            outcome="fakeout",
+            r_multiple=PENDING_FAKEOUT_R,
+            features=features,
+            signal_id=None,
+            notes=f"absorption extreme {extreme:.5f} breached before 5m confirmation",
+        )
+        store.resolve_pending(
+            int(row["id"]), "DISCARDED",
+            f"fakeout: extreme {extreme:.5f} breached after {elapsed_min:.1f} min",
+        )
+        log.info(
+            "PENDING DISCARDED | %s %s | extreme %.5f breached after %.1f min | "
+            "engine_updates=%d",
+            row["symbol"], row["direction"], extreme, elapsed_min, engine.updates,
+        )
+        return "discarded"
+
+    try:
+        tps = [float(x) for x in json.loads(row["take_profits"] or "[]")]
+        rrs = [float(x) for x in json.loads(row["tp_rrs"] or "[]")]
+    except (TypeError, ValueError):
+        store.resolve_pending(int(row["id"]), "DISCARDED", "invalid TP payload")
+        return "discarded"
+
+    send_trade_signal(
+        symbol=row["symbol"],
+        direction=row["direction"],
+        entry=float(row["entry"]),
+        sl=float(row["stop_loss"]),
+        tps=tps,
+        reasoning=row["reasoning"],
+        tp_rrs=rrs,
+        lots=float(row["lots"]),
+        risk_pct=float(row["risk_pct"]),
+        score=int(row["score"]),
+        timeframe=row["timeframe"],
+        macro_insight=row["insight"],
+        pattern=row["setup_type"],
+        session_label=row["session_label"],
+        confirmed_after_min=elapsed_min,
+    )
+
+    sig_id = store.log_signal(
+        symbol=row["symbol"],
+        direction=row["direction"],
+        timeframe=row["timeframe"],
+        entry=float(row["entry"]),
+        stop_loss=float(row["stop_loss"]),
+        take_profits=tps,
+        lots=float(row["lots"]),
+        risk_pct=float(row["risk_pct"]),
+        score=int(row["score"]),
+        confidence=float(row["confidence"]),
+        reasoning=row["reasoning"],
+        setup_type=row["setup_type"],
+        dry_run=dry_run,
+        features=features,
+    )
+    store.resolve_pending(
+        int(row["id"]), "CONFIRMED",
+        f"confirmed after {elapsed_min:.1f} min; signal_id={sig_id}",
+    )
+    log.info(
+        "PENDING CONFIRMED | %s %s | %.1f min retest held | signal_id=%s",
+        row["symbol"], row["direction"], elapsed_min, sig_id,
+    )
+    return "confirmed"
+
+
+def process_pending_signals(store: Store, engine: AdaptiveEngine, cfg: Settings) -> list[dict]:
+    """Check every pending absorption, regardless of the session gate."""
+    confirmed: list[dict] = []
+    for row in store.pending_all():
+        try:
+            created = _parse_ts(row["ts_utc"])
+            if created is None:
+                continue
+            age = (pd.Timestamp.now(tz="UTC").tz_localize(None) - created).total_seconds() / 60.0
+            if age < PENDING_CONFIRM_MIN:
+                continue
+            df = get_ohlcv(row["symbol"], row["timeframe"] or cfg.timeframe, cfg.bars)
+            if df is None or df.empty:
+                log.warning("%s: no data to confirm pending signal", row["symbol"])
+                continue
+            action = _confirm_pending_row(store, engine, row, df, cfg.dry_run)
+            if action == "confirmed":
+                confirmed.append({"id": int(row["id"]), "symbol": row["symbol"]})
+        except Exception as exc:  # noqa: BLE001
+            log.exception("%s: pending confirmation failed - %s", row["symbol"], exc)
+            store.log_event("error", f"{row['symbol']}: pending confirmation failed: {exc}")
+    if confirmed:
+        try:
+            engine.save()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("engine save after confirmation failed - %s", exc)
+    return confirmed
+
+
+# --------------------------------------------------------------------------- #
 #  Session gate (asset-aware)
 # --------------------------------------------------------------------------- #
 def _base_symbol(symbol: str) -> str:
@@ -484,6 +724,10 @@ def _institutional_insight(setup, plan, macro: dict[str, float], verdict) -> str
 def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session: bool = False) -> list[dict]:
     emitted: list[dict] = []
 
+    # Confirmation checks run first: a pending absorption that was created
+    # inside a kill zone must still be graded even if the session closes.
+    process_pending_signals(store, engine, cfg)
+
     # Circuit breaker.
     daily_loss = store.daily_realised_pct(cfg.account_balance)
     if daily_loss <= -cfg.risk.max_daily_loss * 100:
@@ -544,50 +788,42 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 log.info("%s: Outside 20m Macro - entry skipped", symbol)
                 continue
 
-            if store.was_recent(symbol, plan.direction):
+            if store.was_recent(symbol, plan.direction) or store.was_recent_pending(
+                symbol, plan.direction
+            ):
                 log.info("%s: duplicate %s signal within cooldown", symbol, plan.direction)
                 continue
 
             reasoning = "; ".join(setup.notes + verdict.reasons)
             features = setup_features(setup, flow, macro)
-            send_trade_signal(
-                symbol=plan.symbol,
-                direction=plan.direction,
-                entry=plan.entry,
-                sl=plan.stop_loss,
-                tps=[tp.price for tp in plan.take_profits],
-                reasoning=reasoning,
-                tp_rrs=[tp.rr for tp in plan.take_profits],
-                lots=plan.lots,
-                risk_pct=plan.risk_pct,
-                score=setup.score,
-                timeframe=cfg.timeframe,
-                macro_insight=_institutional_insight(setup, plan, macro, verdict),
-                pattern=setup.pattern,
-                session_label=session,
-            )
-
-            sig_id = store.log_signal(
+            pending_id = store.log_pending(
                 symbol=plan.symbol,
                 direction=plan.direction,
                 timeframe=cfg.timeframe,
                 entry=plan.entry,
                 stop_loss=plan.stop_loss,
                 take_profits=[tp.price for tp in plan.take_profits],
+                tp_rrs=[tp.rr for tp in plan.take_profits],
                 lots=plan.lots,
                 risk_pct=plan.risk_pct,
                 score=setup.score,
                 confidence=verdict.confidence,
                 reasoning=reasoning,
                 setup_type=setup.pattern,
-                dry_run=cfg.dry_run,
                 features=features,
+                extreme=setup.absorption.extreme,
+                trigger_price=plan.entry,
+                session_label=session,
+                insight=_institutional_insight(setup, plan, macro, verdict),
             )
-            emitted.append({"id": sig_id, "symbol": symbol, "direction": plan.direction,
+            emitted.append({"id": pending_id, "symbol": symbol, "direction": plan.direction,
                             "entry": plan.entry, "sl": plan.stop_loss,
-                            "score": setup.score, "confidence": verdict.confidence})
-            log.info("SIGNAL %s %s entry=%.5f sl=%.5f lots=%.2f score=%d",
-                     symbol, plan.direction, plan.entry, plan.stop_loss, plan.lots, setup.score)
+                            "score": setup.score, "confidence": verdict.confidence,
+                            "status": "PENDING"})
+            log.info(
+                "PENDING ABSORPTION %s %s entry=%.5f extreme=%.5f | waiting 5m confirmation",
+                symbol, plan.direction, plan.entry, setup.absorption.extreme,
+            )
 
         except Exception as exc:  # noqa: BLE001 - one symbol must never kill the loop
             log.exception("%s: unhandled error - %s", symbol, exc)

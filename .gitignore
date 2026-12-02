@@ -10,6 +10,9 @@
 *.db-journal
 *.db-wal
 *.pkl
+# Trading state is intentionally versioned so Actions runs share memory.
+!heavy_tank.db
+!adaptive_engine.pkl
 logs/
 *.log
 
