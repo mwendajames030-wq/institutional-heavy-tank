@@ -75,6 +75,26 @@ data.
 - State is pickled to `adaptive_engine.pkl` after every update and restored on
   startup, which is what makes GitHub Actions stateless runs remember history.
 
+## 6. Prior-day context as location, not trigger
+
+The completed daily candle is a map, not an entry. Tested candle patterns have
+no standalone edge after costs (Marshall, Young & Rose, 2006, 26 patterns on the
+Dow 1992–2002), and a PDH/PDL touch happens by chance often enough that the touch
+alone is noise. What survives is **location + reaction**:
+
+- The last completed daily candle defines PDH, PDL, PDC, PDO and body/wick
+  anatomy.
+- The prior week and prior month define the larger liquidity pools.
+- The prior day POC/VAH/VAL and prior VWAP define the accepted value area.
+- A close back inside a swept prior high/low is a failed auction; a close
+  outside and a held first pullback is acceptance.
+- ADR20 caps how far a target can honestly project; a 100-pip ladder has to fit
+  inside the remaining daily range.
+
+The live 15m absorption plus VWAP plus sweep remains the trigger. The daily
+layer changes location, confidence, target selection, and the Telegram message.
+It never creates a signal on its own.
+
 ## Sources
 
 - Quantum Algo — reading institutional order flow (volume, delta, footprint).
@@ -86,3 +106,9 @@ data.
 - FuturesHive / TradingView — POC, VAH, VAL, value-area extension, HVN/LVN.
 - Edge Forex — risk reversals and FX option sentiment.
 - River documentation — ADWIN API and online regression ensembles.
+- Day Trading Toolkit — prior-day high/low breakout mechanics.
+- Trading Edges — ICT daily bias and prior-day liquidity.
+- NinjaTrader — daily bias construction.
+- Marshall, Young & Rose (2006), *Journal of Banking & Finance* — candle-pattern
+  profitability after transaction costs.
+- `DAILY_CONTEXT.md` — formulas and integration contract for the daily map.

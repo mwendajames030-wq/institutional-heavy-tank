@@ -15,15 +15,24 @@ The target engine therefore starts in **price space**, not R space:
 3. Derive the R multiples from that target and stop.
 4. Build the TP ladder inside the target.
 
-## Three target references
+## Four target references
 
-### 1. Daily structure
+### 1. Daily context level
+
+The nearest prior-day / prior-session level from `DailyContext`: PDH, PDL,
+prior POC/VAH/VAL, prior VWAP, prior week/month extreme, or Asia/London/NY
+session extreme. This is closest to how a desk actually marks the next draw on
+liquidity, so it outranks the generic projections. A level directly ahead of the
+trade inside `daily_level_buffer × ADR` (default 20%) vetoes the plan instead of
+being used as a target.
+
+### 2. Daily structure
 
 Confirmed daily fractal swings (`find_swings`, 3-bar wings). For a long, the
 nearest swing high beyond the 100-pip floor; for a short, the nearest swing low.
 A target is only valid if it sits between the pip floor and the ADR cap.
 
-### 2. Value-area extension
+### 3. Value-area extension
 
 Daily POC / VAH / VAL from the 70% volume profile.
 
@@ -35,7 +44,7 @@ Daily POC / VAH / VAL from the 70% volume profile.
 The extension matters because price that has accepted outside value is no longer
 mean-reverting to the edge it just left.
 
-### 3. ADR projection
+### 4. ADR projection
 
 Daily ATR(20) is the average daily true range. The engine measures how much of
 that range is already spent from the current daily open and projects a fraction

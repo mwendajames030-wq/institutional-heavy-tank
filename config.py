@@ -103,6 +103,7 @@ class RiskConfig:
     max_target_adr: float = 1.50           # never project beyond 1.5x daily range
     min_adr_room: float = 0.35             # abort if >65% of ADR already spent
     structure_lookback: int = 3            # daily fractal swing width
+    daily_level_buffer: float = 0.20       # veto a target into a level inside 20% ADR
     tp_weights: tuple[float, ...] = (0.35, 0.30, 0.20, 0.15)
 
 
@@ -192,6 +193,9 @@ def load_settings() -> Settings:
         min_rr=_env_float("MIN_RR", RiskConfig.min_rr),
         min_target_pips=_env_float("MIN_TARGET_PIPS", RiskConfig.min_target_pips),
         min_target_rr=_env_float("MIN_TARGET_RR", RiskConfig.min_target_rr),
+        daily_level_buffer=_env_float(
+            "DAILY_LEVEL_BUFFER", RiskConfig.daily_level_buffer
+        ),
     )
 
     return Settings(

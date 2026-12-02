@@ -5,7 +5,7 @@
 1. **Detect** — absorption + sweep + VWAP + macro confluence passes.
 2. **Stage** — the setup is written to `pending_signals`, not Telegram.
    - `ts_utc`, entry, stop, dynamic 100+ pip TP ladder, derived R multiples,
-     features, absorption extreme.
+     features, absorption extreme, and the `daily_line` captured at detection.
 3. **Retest** — every live block checks pending rows after 5 minutes.
    - Long: any 15m low at or below the absorption low before confirmation = fakeout.
    - Short: any 15m high at or above the absorption high before confirmation = fakeout.

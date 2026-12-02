@@ -102,6 +102,7 @@ def send_trade_signal(
     hook: str | None = None,
     pattern: str | None = None,
     session_label: str | None = None,
+    daily_line: str | None = None,
     confirmed_after_min: float | None = None,
 ) -> bool:
     """Format and dispatch the JTECH institutional signal."""
@@ -137,6 +138,8 @@ def send_trade_signal(
             f"\u23F1 <b>CONFIRMED AFTER:</b> <code>{confirmed_after_min:.1f} min</code> "
             "of absorption retest"
         )
+    if daily_line:
+        lines.append(f"\U0001F4CA <b>DAILY:</b> <i>{_clean(daily_line, 180)}</i>")
 
     lines += [
         "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",

@@ -46,6 +46,7 @@ from config import (
     Settings,
     load_settings,
 )
+from daily_context import build_daily_context
 from data_feed import get_macro_snapshot, get_ohlcv
 from order_flow import analyse_flow
 from risk_manager import build_trade_plan, pips_between, pip_size, validate_plan
@@ -78,6 +79,7 @@ CREATE TABLE IF NOT EXISTS signals (
     score        INTEGER NOT NULL,
     confidence   REAL NOT NULL,
     reasoning    TEXT NOT NULL,
+    daily_line   TEXT,
     dry_run      INTEGER NOT NULL,
     features     TEXT,              -- JSON of the adaptive feature vector
     outcome      TEXT,              -- NULL until resolved (win/loss/breakeven)
@@ -110,6 +112,7 @@ CREATE TABLE IF NOT EXISTS pending_signals (
     score         INTEGER NOT NULL,
     confidence    REAL NOT NULL,
     reasoning     TEXT NOT NULL,
+    daily_line    TEXT,
     setup_type    TEXT,
     features      TEXT,
     extreme       REAL NOT NULL,
@@ -151,10 +154,17 @@ class Store:
             "tp4": "REAL",
             "setup_type": "TEXT",
             "status": "TEXT DEFAULT 'OPEN'",
+            "daily_line": "TEXT",
         }
         for name, ddl in additions.items():
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE signals ADD COLUMN {name} {ddl}")
+
+        pending_cols = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(pending_signals)")
+        }
+        if "daily_line" not in pending_cols:
+            self.conn.execute("ALTER TABLE pending_signals ADD COLUMN daily_line TEXT")
 
         # Backfill TP columns and status for rows written before this schema.
         rows = self.conn.execute(
@@ -195,15 +205,17 @@ class Store:
             """INSERT INTO signals
                (ts_utc, symbol, direction, timeframe, entry, stop_loss, take_profits,
                 tp1, tp2, tp3, tp4, setup_type, status,
-                lots, risk_pct, score, confidence, reasoning, dry_run, features)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                lots, risk_pct, score, confidence, reasoning, daily_line,
+                dry_run, features)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 kw["symbol"], kw["direction"], kw["timeframe"], kw["entry"],
                 kw["stop_loss"], json.dumps(tps), *padded,
                 kw.get("setup_type") or "SMC", "OPEN",
                 kw["lots"], kw["risk_pct"], kw["score"], kw["confidence"],
-                kw["reasoning"], int(kw["dry_run"]),
+                kw["reasoning"], kw.get("daily_line") or "",
+                int(kw["dry_run"]),
                 json.dumps(kw.get("features") or {}),
             ),
         )
@@ -216,15 +228,16 @@ class Store:
             """INSERT INTO pending_signals
                (ts_utc, symbol, direction, timeframe, entry, stop_loss,
                 take_profits, tp_rrs, lots, risk_pct, score, confidence,
-                reasoning, setup_type, features, extreme, trigger_price,
-                session_label, insight, status)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'PENDING')""",
+                reasoning, daily_line, setup_type, features, extreme,
+                trigger_price, session_label, insight, status)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'PENDING')""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 kw["symbol"], kw["direction"], kw["timeframe"], kw["entry"],
                 kw["stop_loss"], json.dumps(kw["take_profits"]),
                 json.dumps(kw["tp_rrs"]), kw["lots"], kw["risk_pct"],
                 kw["score"], kw["confidence"], kw["reasoning"],
+                kw.get("daily_line") or "",
                 kw.get("setup_type") or "Institutional Absorption",
                 json.dumps(kw.get("features") or {}), kw["extreme"],
                 kw["trigger_price"], kw.get("session_label"),
@@ -636,6 +649,7 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
         macro_insight=row["insight"],
         pattern=row["setup_type"],
         session_label=row["session_label"],
+        daily_line=row["daily_line"],
         confirmed_after_min=elapsed_min,
     )
 
@@ -652,6 +666,7 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
         confidence=float(row["confidence"]),
         reasoning=row["reasoning"],
         setup_type=row["setup_type"],
+        daily_line=row["daily_line"],
         dry_run=dry_run,
         features=features,
     )
@@ -750,13 +765,20 @@ def in_macro_window(now: datetime | None = None) -> bool:
 
 
 def _institutional_insight(setup, plan, macro: dict[str, float], verdict) -> str:
-    """Narrative insight anchored to absorption price, VWAP and the VP target."""
+    """Narrative insight anchored to absorption price, VWAP, daily map and target."""
     side = "selling" if setup.direction == "short" else "buying"
     bias = "bearish" if setup.direction == "short" else "bullish"
     dxy = float(macro.get("DXY_pct", 0.0))
     yld = float(macro.get("US10Y_pct", 0.0))
+    daily = ""
+    if setup.daily is not None:
+        daily = (
+            f"Daily bias {setup.daily.bias.upper()} with PDH {setup.daily.pdh:.5f} "
+            f"and PDL {setup.daily.pdl:.5f}. Prior POC {setup.daily.prior_poc:.5f}. "
+        )
     return (
         f"Aggressive {side} absorbed at {setup.absorption.extreme:.5f}. "
+        f"{daily}"
         f"VWAP at {setup.vwap:.5f} confirms {bias} bias. "
         f"Target is {plan.target_label} at {plan.target_price:.5f} "
         f"({plan.target_pips:.0f} pips / {plan.runway_rr:.1f}R). "
@@ -808,7 +830,11 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 log.exception("%s: outcome resolution failed - %s", symbol, exc)
                 store.log_event("error", f"{symbol}: outcome resolution failed: {exc}")
 
-            setup = scan_symbol(symbol, df, engine=engine, macro=macro)
+            daily_df = get_ohlcv(symbol, "1d", 180)
+            daily = build_daily_context(symbol, df, daily_df)
+            setup = scan_symbol(
+                symbol, df, engine=engine, macro=macro, daily=daily
+            )
             if setup is None:
                 log.info("%s: no confluence setup", symbol)
                 continue
@@ -820,7 +846,6 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 store.log_event("info", f"{symbol} veto: {verdict.reasons}")
                 continue
 
-            daily_df = get_ohlcv(symbol, "1d", 180)
             plan = build_trade_plan(
                 setup, df, cfg.risk, cfg.account_balance, daily_df=daily_df
             )
@@ -857,6 +882,7 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 confidence=verdict.confidence,
                 reasoning=reasoning,
                 setup_type=setup.pattern,
+                daily_line=plan.daily_line,
                 features=features,
                 extreme=setup.absorption.extreme,
                 trigger_price=plan.entry,
@@ -911,6 +937,10 @@ def send_test_signal(cfg: Settings, store: Store) -> bool:
     ratios = [round(dist / distance, 2) for dist in tp_distances]
     tp_pips = [dist / pip for dist in tp_distances]
 
+    daily_df = get_ohlcv(symbol, "1d", 180)
+    daily = build_daily_context(symbol, df, daily_df)
+    daily_line = daily.telegram_line() if daily else ""
+
     macro = get_macro_snapshot()
     dxy = float(macro.get("DXY_pct", 0.0))
     yields = float(macro.get("US10Y_pct", 0.0))
@@ -935,6 +965,7 @@ def send_test_signal(cfg: Settings, store: Store) -> bool:
         macro_insight=insight,
         hook="\U0001F525 INSTITUTIONAL ABSORPTION DETECTED. MASSIVE ASYMMETRIC SETUP.",
         session_label=active_session(symbol) or "JTECH 24/5 Desk",
+        daily_line=daily_line,
     )
     store.log_event("info", f"Test signal broadcast: {ok}")
     log.info("Test signal broadcast: %s", ok)

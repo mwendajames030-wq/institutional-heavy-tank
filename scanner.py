@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 
 from config import ScannerConfig, settings
+from daily_context import DailyContext
 
 log = logging.getLogger("heavy_tank.scanner")
 
@@ -109,6 +110,25 @@ class Setup:
     notes: list[str] = field(default_factory=list)
     pattern: str = "Institutional Absorption"
     confidence: float = 0.0
+    daily: DailyContext | None = None
+
+    @property
+    def daily_aligned(self) -> bool:
+        return bool(self.daily and self.daily.bias == self.bias)
+
+    @property
+    def daily_opposed(self) -> bool:
+        return bool(
+            self.daily
+            and self.daily.bias != "neutral"
+            and self.daily.bias != self.bias
+        )
+
+    @property
+    def daily_level_hit(self) -> tuple[bool, str, float]:
+        if self.daily is None:
+            return False, "", 0.0
+        return self.daily.level_confluence(self.entry)
 
     @property
     def confluence_count(self) -> int:
@@ -117,11 +137,16 @@ class Setup:
         count += 1 if any(z.kind == "fvg" for z in self.zones) else 0
         count += 1 if any(z.kind == "ob" for z in self.zones) else 0
         count += 1 if self.vp.position in ("discount", "premium") else 0
+        count += 1 if self.daily_aligned else 0
+        count += 1 if self.daily_level_hit[0] else 0
         return count
 
     @property
     def prior_confidence(self) -> float:
-        return max(0.0, min(1.0, 0.45 + 0.12 * self.confluence_count))
+        prior = 0.45 + 0.12 * self.confluence_count
+        if self.daily_opposed:
+            prior -= 0.10
+        return max(0.0, min(1.0, prior))
 
     @property
     def score(self) -> int:
@@ -131,14 +156,20 @@ class Setup:
         s += 10 if self.vp.position in ("discount", "premium") else 0
         s += 8 if any(z.kind == "fvg" for z in self.zones) else 0
         s += 9 if any(z.kind == "ob" for z in self.zones) else 0
-        return min(s, 100)
+        if self.daily_aligned:
+            s += 6
+        elif self.daily_opposed:
+            s -= 6
+        if self.daily_level_hit[0]:
+            s += 5
+        return max(0, min(s, 100))
 
 
 def setup_features(setup: Setup, flow=None, macro: dict[str, float] | None = None) -> dict:
     """Numeric-only feature vector shared by the gate and the learning loop."""
     macro = macro or {}
     vwap_dist = (setup.entry - setup.vwap) / setup.entry if setup.entry else 0.0
-    return {
+    features = {
         "score": setup.score / 100.0,
         "confluence": float(setup.confluence_count),
         "absorption_z": float(setup.absorption.volume_z),
@@ -155,6 +186,30 @@ def setup_features(setup: Setup, flow=None, macro: dict[str, float] | None = Non
         "us10y_pct": float(macro.get("US10Y_pct", 0.0)),
         "direction_long": 1.0 if setup.direction == "long" else 0.0,
     }
+    if setup.daily is not None:
+        features.update(setup.daily.as_features(setup.direction))
+        hit, _, dist = setup.daily.level_confluence(setup.entry)
+        features["daily_level_confluence"] = 1.0 if hit else 0.0
+        features["daily_level_distance"] = float(dist / setup.entry) if setup.entry else 0.0
+    else:
+        features.update(
+            {
+                "daily_bias": 0.0,
+                "daily_bias_strength": 0.0,
+                "daily_aligned": 0.0,
+                "daily_trend": 0.0,
+                "daily_range_pct": 0.0,
+                "daily_close_pos": 0.5,
+                "daily_body_pct": 0.0,
+                "daily_upper_wick": 0.0,
+                "daily_lower_wick": 0.0,
+                "daily_sweep": 0.0,
+                "daily_gap": 0.0,
+                "daily_level_confluence": 0.0,
+                "daily_level_distance": 0.0,
+            }
+        )
+    return features
 
 
 # --------------------------------------------------------------------------- #
@@ -518,6 +573,7 @@ def scan_symbol(
     df: pd.DataFrame,
     engine=None,
     macro: dict[str, float] | None = None,
+    daily: DailyContext | None = None,
 ) -> Setup | None:
     """
     Institutional detection pass.
@@ -603,6 +659,18 @@ def scan_symbol(
             f"{sum(z.kind == 'fvg' for z in relevant_zones)} FVG / "
             f"{sum(z.kind == 'ob' for z in relevant_zones)} OB in confluence"
         )
+    if daily is not None:
+        context_note = (
+            f"Daily bias {daily.bias.upper()} | PDH {daily.pdh:.5f} "
+            f"PDL {daily.pdl:.5f}"
+        )
+        if daily.prior_poc > 0:
+            context_note += f" | prior POC {daily.prior_poc:.5f}"
+        notes.append(context_note)
+        if daily.daily_trend != "neutral":
+            notes.append(f"Daily structure {daily.daily_trend}")
+        if daily.sweep_state not in {"inside prior range", "none", ""}:
+            notes.append(daily.sweep_state)
 
     setup = Setup(
         symbol=symbol,
@@ -616,7 +684,14 @@ def scan_symbol(
         vwap=vwap,
         zones=relevant_zones,
         notes=notes,
+        daily=daily,
     )
+
+    if daily is not None and daily.bias != "neutral" and daily.bias != bias:
+        log.info(
+            "%s: setup is against daily bias %s - confidence penalty",
+            symbol, daily.bias.upper(),
+        )
 
     if detect_judas(df, sweep, bias):
         setup.pattern = "JUDAS SWING"

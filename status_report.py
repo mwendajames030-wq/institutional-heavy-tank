@@ -49,18 +49,27 @@ def main() -> int:
             report["pending_signals"] = conn.execute(
                 "SELECT COUNT(*) FROM pending_signals WHERE status='PENDING'"
             ).fetchone()[0]
+            pending_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(pending_signals)")
+            }
+            signal_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(signals)")
+            }
+            pending_daily = ", daily_line" if "daily_line" in pending_cols else ""
+            signal_daily = ", daily_line" if "daily_line" in signal_cols else ""
             report["pending_detail"] = [
                 dict(row)
                 for row in conn.execute(
-                    "SELECT id, ts_utc, symbol, direction, entry, extreme, status "
-                    "FROM pending_signals ORDER BY id DESC LIMIT 10"
+                    "SELECT id, ts_utc, symbol, direction, entry, extreme, status"
+                    f"{pending_daily} FROM pending_signals ORDER BY id DESC LIMIT 10"
                 )
             ]
             report["last_signals"] = [
                 dict(row)
                 for row in conn.execute(
                     "SELECT id, ts_utc, symbol, direction, entry, stop_loss, "
-                    "outcome, resolved_ts FROM signals ORDER BY id DESC LIMIT 10"
+                    f"outcome, resolved_ts{signal_daily} FROM signals "
+                    "ORDER BY id DESC LIMIT 10"
                 )
             ]
         finally:

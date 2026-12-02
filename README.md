@@ -31,8 +31,8 @@ specified trade plan to Telegram. Live order placement is gated behind
                  │  ai_brain  │──────────────────────────────────────────────┐
                  └─────┬──────┘                                              │
                        ▼                                                     │
-                 ┌────────────┐   ATR stop beyond sweep wick · 1:2/5/10/20    │
-                 │risk_manager│   runway to next pool · 0.5% position sizing  │
+                 ┌────────────┐   ATR stop · daily level / VA / ADR target   │
+                 │risk_manager│   100+ pip TP ladder · 0.5% position sizing    │
                  └─────┬──────┘                                              │
                        ▼                                                     ▼
                  ┌─────────────────┐   ┌──────────┐   ┌──────────────┐
@@ -46,7 +46,8 @@ specified trade plan to Telegram. Live order placement is gated behind
 |---|---|
 | `config.py` | Immutable settings from env; kill zones, risk envelope, symbols. |
 | `data_feed.py` | OHLCV with graceful degradation: MT5 → biquote.io → yfinance. |
-| `scanner.py` | SMC detection + volume profile + confluence engine → `Setup`. |
+| `daily_context.py` | Prior day/week/month levels, POC/VAH/VAL, VWAP, sessions, bias, sweep state, target map. |
+| `scanner.py` | SMC detection + volume profile + daily context + confluence engine → `Setup`. |
 | `order_flow.py` | BVC delta, CVD, divergence, absorption, iceberg heuristic. |
 | `ai_brain.py` | News veto, DXY/US10Y correlation veto, River online edge, optional LLM. |
 | `risk_manager.py` | ATR stop, runway, multi-tier TPs, lot sizing → `TradePlan`. |
@@ -78,12 +79,19 @@ divergence reading. Absorption = heavy volume + near-zero net delta + narrow
 body (passive side defending). An iceberg is modelled as repeated absorption in a
 tight band (a level refilling).
 
-**Volume profile + dynamic targets.** POC / VAH / VAL with a 70% value area.
-The daily value area is one of three target references; the engine also reads
-confirmed daily swings and the remaining daily ADR. Every published target is
-at least 100 pips away, capped at 1.5x daily ADR, and the TP ladder is built in
-price space so its R multiples move with the instrument instead of being fixed
-at 1:2 / 1:3 / 1:4.
+**Daily map + volume profile.** The last completed daily candle supplies
+PDH/PDL/PDC/PDO, prior-week and prior-month extremes, prior-day POC/VAH/VAL,
+prior VWAP, Asia/London/New York extremes, the opening range, ADR20, candle
+anatomy, bias, and sweep/gap state. See `DAILY_CONTEXT.md`. The 15m absorption,
+VWAP and sweep remain the trigger; the daily layer is location and target
+context.
+
+**Dynamic targets.** Target priority is prior daily/session level, confirmed
+daily swing, value-area extension, then remaining-ADR projection. Every published
+target is at least 100 pips away, capped at 1.5x daily ADR, and the TP ladder is
+built in price space so its R multiples move with the instrument instead of being
+fixed at 1:2 / 1:3 / 1:4. A level directly ahead inside 20% of ADR vetoes the
+plan.
 
 **Online learning.** [River](https://github.com/online-ml/river) provides
 incremental models (`learn_one` / `predict_proba_one`). The `OnlineEdgeModel`
@@ -137,6 +145,7 @@ All knobs live in `config.py` and are overridable via `.env`:
 | `MAX_DAILY_LOSS` | Daily circuit breaker (default `0.02`). |
 | `MIN_TARGET_PIPS` | First TP / target floor (default `100`). |
 | `MIN_TARGET_RR` | Target viability floor (default `1.8R`). |
+| `DAILY_LEVEL_BUFFER` | Veto a target running into a level inside this fraction of ADR (default `0.20`). |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Signal routing. |
 | `OPENAI_API_KEY` / `OLLAMA_BASE_URL` | LLM reviewer (optional). |
 
@@ -148,6 +157,8 @@ All knobs live in `config.py` and are overridable via `.env`:
 ⚡ JTECH INSTITUTIONAL CONFIRMED ⚡
 EURUSD  •  BUY  •  15m
 🔥 ABSORPTION CONFIRMED AFTER 5M RETEST.
+⏱ CONFIRMED AFTER: 5.0 min of absorption retest
+📊 DAILY: BULLISH BIAS | PDH 1.09200 | PDL 1.07800 | POC 1.08350 | ADR USED 68%
 
 🎯 ENTRY: 1.08420
 🛑 STOP LOSS: 1.08100

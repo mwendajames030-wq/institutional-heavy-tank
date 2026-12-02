@@ -71,6 +71,8 @@ class TradePlan:
     poc: float = 0.0
     vah: float = 0.0
     val: float = 0.0
+    daily_bias: str = "neutral"
+    daily_line: str = ""
     comment: str = ""
 
     @property
@@ -200,6 +202,23 @@ def _value_area_target(
     return None, ""
 
 
+def _context_target(
+    ctx,
+    entry: float,
+    direction: str,
+    min_dist: float,
+    max_dist: float,
+) -> tuple[float | None, str]:
+    """Nearest prior-day / prior-session level that clears the pip floor."""
+    if ctx is None:
+        return None, ""
+    picked = ctx.context_target(entry, direction, min_dist, max_dist)
+    if picked is None:
+        return None, ""
+    price, label = picked
+    return price, label
+
+
 def _normalise_weights(weights: tuple[float, ...], count: int) -> list[float]:
     raw = list(weights[:count])
     if len(raw) < count:
@@ -278,6 +297,19 @@ def build_trade_plan(
         )
         return None
 
+    ctx = setup.daily
+    if ctx is not None:
+        opp_price, opp_label, opp_dist = ctx.opposing_level(setup.entry, setup.direction)
+        if opp_price > 0 and opp_dist < cfg.daily_level_buffer * adr_val:
+            log.info(
+                "%s: %s %.5f is only %.0f pips ahead - opposing daily level, aborting",
+                setup.symbol, opp_label, opp_price, opp_dist / pip,
+            )
+            return None
+
+    context_level, context_label = _context_target(
+        ctx, setup.entry, setup.direction, min_dist, max_dist
+    )
     structure_level, structure_label = _structure_target(
         daily, setup.entry, long, min_dist, max_dist, cfg.structure_lookback
     )
@@ -285,7 +317,10 @@ def build_trade_plan(
         setup.entry, vp, long, min_dist, max_dist
     )
 
-    if structure_level is not None:
+    if context_level is not None:
+        target = context_level
+        target_label = context_label
+    elif structure_level is not None:
         target = structure_level
         target_label = structure_label
     elif vp_level is not None:
@@ -379,10 +414,12 @@ def build_trade_plan(
         return None
 
     risk_pct = (lots * stop_distance * value_per_unit) / balance * 100.0
+    daily_bias = ctx.bias if ctx is not None else "neutral"
+    daily_line = ctx.telegram_line() if ctx is not None else ""
     comment = (
         f"pip_size={pip:g}; target={target_source}; ADR={adr_val / pip:.0f} pips; "
-        f"target={target_pips:.0f} pips; daily POC={vp.poc:.5f} "
-        f"VAH={vp.vah:.5f} VAL={vp.val:.5f}; "
+        f"target={target_pips:.0f} pips; daily_bias={daily_bias}; "
+        f"daily POC={vp.poc:.5f} VAH={vp.vah:.5f} VAL={vp.val:.5f}; "
         f"risk ${risk_amount:,.2f} ({cfg.max_risk_per_trade * 100:.2f}% cap)"
     )
 
@@ -407,6 +444,8 @@ def build_trade_plan(
         poc=vp.poc,
         vah=vp.vah,
         val=vp.val,
+        daily_bias=daily_bias,
+        daily_line=daily_line,
         comment=comment,
     )
 
