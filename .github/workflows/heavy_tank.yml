@@ -33,6 +33,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Restore tank state (dedupe + adaptive learning)
+        uses: actions/cache@v4
+        with:
+          path: |
+            heavy_tank.db
+            adaptive_engine.pkl
+          # Unique key per run so the cache is written; restore-keys pulls the newest.
+          key: heavy-tank-state-${{ github.run_id }}
+          restore-keys: |
+            heavy-tank-state-
+
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
