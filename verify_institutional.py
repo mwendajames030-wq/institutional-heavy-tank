@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from adaptive import AdaptiveEngine
-from main import Store, resolve_open_signals
+from main import Store, _confirm_pending_row, resolve_open_signals
 from risk_manager import MIN_TARGET_RR, build_trade_plan, validate_plan
 from scanner import detect_absorption, macro_diverges, scan_symbol
 
@@ -114,6 +114,54 @@ def main() -> int:
         assert abs(float(outcome["r_multiple"]) - 5.0) < 1e-6, dict(outcome)
         assert engine.updates == 1
 
+    # Pending confirmation: 5m retest held -> CONFIRMED; extreme breach -> fakeout.
+    with tempfile.TemporaryDirectory() as tmp:
+        pstore = Store(str(Path(tmp) / "p.db"))
+        pengine = AdaptiveEngine(path=Path(tmp) / "p.pkl")
+        pidx = pd.date_range(
+            end=pd.Timestamp.now(tz="UTC").floor("15min"), periods=10, freq="15min", tz="UTC"
+        )
+        calm = pd.DataFrame(
+            {"open": 1.002, "high": 1.004, "low": 1.001, "close": 1.003, "volume": 100.0},
+            index=pidx,
+        )
+        old = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=6)).isoformat()
+        pid = pstore.log_pending(
+            symbol="EURUSD=X", direction="long", timeframe="15m", entry=1.002,
+            stop_loss=0.999, take_profits=[1.008, 1.011, 1.014, 1.017],
+            tp_rrs=[2, 3, 4, 5], lots=0.1, risk_pct=0.5, score=85, confidence=0.8,
+            reasoning="verify", setup_type="Institutional Absorption",
+            features={"score": 0.8}, extreme=1.0, trigger_price=1.002,
+            session_label="London", insight="verify",
+        )
+        pstore.conn.execute("UPDATE pending_signals SET ts_utc=? WHERE id=?", (old, pid))
+        pstore.conn.commit()
+        prow = pstore.conn.execute("SELECT * FROM pending_signals WHERE id=?", (pid,)).fetchone()
+        assert _confirm_pending_row(pstore, pengine, prow, calm, True) == "confirmed"
+        assert pstore.conn.execute(
+            "SELECT status FROM pending_signals WHERE id=?", (pid,)
+        ).fetchone()[0] == "CONFIRMED"
+
+        pid2 = pstore.log_pending(
+            symbol="GBPUSD=X", direction="short", timeframe="15m", entry=1.0,
+            stop_loss=1.003, take_profits=[0.994, 0.991, 0.988, 0.985],
+            tp_rrs=[2, 3, 4, 5], lots=0.1, risk_pct=0.5, score=80, confidence=0.7,
+            reasoning="verify", setup_type="Institutional Absorption",
+            features={"score": 0.7}, extreme=1.01, trigger_price=1.0,
+            session_label="NY", insight="verify",
+        )
+        pstore.conn.execute("UPDATE pending_signals SET ts_utc=? WHERE id=?", (old, pid2))
+        pstore.conn.commit()
+        spike = calm.copy()
+        spike.loc[spike.index[-1], "high"] = 1.02
+        prow2 = pstore.conn.execute("SELECT * FROM pending_signals WHERE id=?", (pid2,)).fetchone()
+        assert _confirm_pending_row(pstore, pengine, prow2, spike, True) == "discarded"
+        assert pstore.conn.execute(
+            "SELECT status FROM pending_signals WHERE id=?", (pid2,)
+        ).fetchone()[0] == "DISCARDED"
+        assert pstore.all_outcomes()[-1]["outcome"] == "fakeout"
+
+    print("VERIFY_PENDING_OK")
     print("VERIFY_INSTITUTIONAL_OK")
     print(
         f"absorption_z={ab.volume_z:.2f} range_ratio={ab.range_ratio:.2f} "
