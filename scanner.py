@@ -344,7 +344,8 @@ def detect_absorption(df: pd.DataFrame, lookback: int = 5) -> Absorption | None:
     lows = df["low"].to_numpy()
     closes = df["close"].to_numpy()
 
-    for i in range(len(df) - 1, max(len(df) - lookback - 1, 20), -1):
+    # Use closed candles only: the final bar is still forming.
+    for i in range(len(df) - 2, max(len(df) - lookback - 1, 20), -1):
         z = vol_z.iloc[i]
         rr = range_ratio.iloc[i]
         if pd.isna(z) or pd.isna(rr):

@@ -29,11 +29,16 @@ def _frame(n: int = 120) -> pd.DataFrame:
     close[100] = 1.0005
     high[100] = 1.0012
     vol[100] = 150.0
-    op[119] = 1.0002
+    op[118] = 1.0002
+    high[118] = 1.0009
+    low[118] = 1.0000
+    close[118] = 1.0008
+    vol[118] = 320.0
+    op[119] = 1.0008
     high[119] = 1.0009
-    low[119] = 1.0000
+    low[119] = 1.0007
     close[119] = 1.0008
-    vol[119] = 320.0
+    vol[119] = 100.0
     return pd.DataFrame(
         {"open": op, "high": high, "low": low, "close": close, "volume": vol}, index=idx
     )
