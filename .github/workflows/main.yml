@@ -42,7 +42,7 @@ jobs:
       OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
       DRY_RUN: "true"
       ACCOUNT_BALANCE: "10000"
-      MIN_RR: "2.0"
+      MIN_RR: "1.0"
 
     steps:
       - name: Checkout
