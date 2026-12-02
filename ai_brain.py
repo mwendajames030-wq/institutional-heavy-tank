@@ -160,8 +160,15 @@ def _llm_review(setup: Setup, flow: FlowState | None, macro: dict[str, float]) -
         f"Macro: DXY {macro.get('DXY_pct', 0):+.2f}% | US10Y {macro.get('US10Y_pct', 0):+.2f}%\n"
     )
     prompt = (
-        "You are a prop-desk risk reviewer. Given this pre-trade context, reply with "
-        "exactly two lines:\nLINE1: APPROVE or VETO\nLINE2: one sentence of reasoning.\n\n"
+        "You are a prop-desk risk reviewer. The deterministic SMC scanner, order-flow "
+        "model, macro filter and adaptive confidence gate have already run.\n"
+        "Your job is to catch ONLY hard blockers: imminent high-impact news, a clear "
+        "macro contradiction, stale/illiquid data, or invalid trade geometry.\n"
+        "Do NOT veto merely because confluence is moderate or order flow is neutral - "
+        "the quantitative gates already sized that risk.\n\n"
+        "Reply with exactly two lines:\n"
+        "LINE1: APPROVE or VETO\n"
+        "LINE2: one sentence of reasoning.\n\n"
         + context
     )
 
@@ -240,7 +247,16 @@ def review_setup(
     llm_comment = _llm_review(setup, flow, macro)
     if llm_comment:
         reasons.append(f"LLM: {llm_comment}")
-        if llm_comment.upper().lstrip().startswith("VETO"):
+        llm_veto = llm_comment.upper().lstrip().startswith("VETO")
+        strong = setup.confidence >= 0.75 or setup.score >= 70
+        if llm_veto and strong:
+            # The LLM is advisory on already-strong deterministic setups; it cannot
+            # override the quantitative gates. It still blocks weak candidates.
+            reasons.append(
+                f"LLM veto overridden (deterministic confidence {setup.confidence:.2f}, "
+                f"score {setup.score})"
+            )
+        elif llm_veto:
             return Verdict(False, confidence, reasons, llm_comment)
 
     return Verdict(True, min(confidence, 0.99), reasons, llm_comment)
