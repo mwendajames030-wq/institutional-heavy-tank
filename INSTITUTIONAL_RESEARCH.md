@@ -37,9 +37,17 @@ on a candle but fight the session's cost basis.
 - **VAH / VAL** = upper and lower edges of that value area.
 
 For FX, tick volume or the compression proxy replaces contract volume. Daily
-VAH/VAL are used as the profit target: long targets VAH, short targets VAL.
-If the next value-area edge is under 5R away, the trade is aborted instead of
-inventing a target.
+VAH/VAL are one of three profit references, not the whole target model:
+
+- **Daily structure** — nearest confirmed swing high/low beyond entry.
+- **Value-area extension** — VAH/VAL, projected one value-area width when price
+  has already accepted outside value.
+- **ADR projection** — a fraction of the remaining daily average true range.
+
+The chosen target must be at least 100 pips away (asset-adjusted), no further
+than 1.5x daily ADR, and at least 1.8R. TP1 is the first 100-pip shelf; TP2-TP4
+divide the remaining target evenly. R multiples are derived from that geometry,
+never hard-coded to 1:2 / 1:3 / 1:4.
 
 ## 4. Options flow as an FX leading indicator
 
@@ -72,5 +80,9 @@ data.
 - Quantum Algo — reading institutional order flow (volume, delta, footprint).
 - Quantum Algo — VWAP intraday setups used by institutions.
 - OneTradeJournal / New Hope — POC, value area, VAH/VAL calculation.
+- Offbeat Forex — average daily range table for 28 FX pairs, gold, silver.
+- Investopedia — ATR formula and Chandelier Exit trailing stops.
+- Alpha Algo Trading — ATR stop-loss with multiple take-profit targets.
+- FuturesHive / TradingView — POC, VAH, VAL, value-area extension, HVN/LVN.
 - Edge Forex — risk reversals and FX option sentiment.
 - River documentation — ADWIN API and online regression ensembles.

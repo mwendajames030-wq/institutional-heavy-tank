@@ -79,17 +79,31 @@ MACRO_WINDOW_END_MIN = 10
 
 @dataclass(frozen=True)
 class RiskConfig:
-    """Position-level risk envelope."""
+    """Position-level risk envelope.
+
+    Targets are volatility-first, not fixed-R: at least `min_target_pips` and
+    projected from daily structure, value-area extension, or ADR. TP1 is the
+    first 100-pip shelf and TP2-TP4 divide the remaining dynamic target, so the
+    published R multiples move with each instrument instead of being locked to
+    1:2 / 1:3 / 1:4.
+    """
 
     max_risk_per_trade: float = 0.005      # 0.5% of equity per idea
     max_daily_loss: float = 0.02           # halt after -2% on the day
     max_open_positions: int = 3
     atr_period: int = 14
     atr_sl_buffer: float = 0.25            # SL placed 0.25*ATR beyond the sweep wick
-    min_rr: float = 2.0                    # reject setups below 1:2
-    min_target_rr: float = 5.0             # daily VAH/VAL must be >= 1:5 away
-    tp_ratios: tuple[float, ...] = (2.0, 3.0, 4.0, 5.0)  # capped at VP target
-    tp_weights: tuple[float, ...] = (0.40, 0.30, 0.20, 0.10)  # partials per tier
+
+    # --- target engine ---------------------------------------------------- #
+    min_target_pips: float = 100.0         # 100+ pips per published idea
+    min_target_rr: float = 1.8             # viability floor, not a TP ladder
+    min_rr: float = 1.0                    # first partial must at least cover risk
+    adr_period: int = 20                   # daily average true range
+    target_adr_fraction: float = 0.80      # aim for 80% of remaining daily range
+    max_target_adr: float = 1.50           # never project beyond 1.5x daily range
+    min_adr_room: float = 0.35             # abort if >65% of ADR already spent
+    structure_lookback: int = 3            # daily fractal swing width
+    tp_weights: tuple[float, ...] = (0.35, 0.30, 0.20, 0.15)
 
 
 @dataclass(frozen=True)
@@ -176,6 +190,8 @@ def load_settings() -> Settings:
         max_risk_per_trade=_env_float("MAX_RISK_PER_TRADE", RiskConfig.max_risk_per_trade),
         max_daily_loss=_env_float("MAX_DAILY_LOSS", RiskConfig.max_daily_loss),
         min_rr=_env_float("MIN_RR", RiskConfig.min_rr),
+        min_target_pips=_env_float("MIN_TARGET_PIPS", RiskConfig.min_target_pips),
+        min_target_rr=_env_float("MIN_TARGET_RR", RiskConfig.min_target_rr),
     )
 
     return Settings(

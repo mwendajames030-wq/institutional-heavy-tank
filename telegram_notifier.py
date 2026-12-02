@@ -18,6 +18,7 @@ from typing import Iterable
 import requests
 
 from config import settings
+from risk_manager import pips_between
 
 log = logging.getLogger("heavy_tank.telegram")
 
@@ -92,6 +93,7 @@ def send_trade_signal(
     reasoning: str,
     *,
     tp_rrs: Iterable[float] | None = None,
+    tp_pips: Iterable[float] | None = None,
     lots: float | None = None,
     risk_pct: float | None = None,
     score: int | None = None,
@@ -105,6 +107,9 @@ def send_trade_signal(
     """Format and dispatch the JTECH institutional signal."""
     tps = list(tps)
     rrs = list(tp_rrs) if tp_rrs is not None else []
+    pips = list(tp_pips) if tp_pips is not None else [
+        pips_between(symbol, entry, tp) for tp in tps
+    ]
     tf = timeframe or settings.timeframe
 
     is_long = direction.lower() == "long"
@@ -138,14 +143,23 @@ def send_trade_signal(
         "",
         f"\U0001F3AF <b>ENTRY:</b> <code>{entry:.5f}</code>",
         f"\U0001F6D1 <b>STOP LOSS:</b> <code>{sl:.5f}</code>",
+    ]
+    if pips:
+        lines.append(
+            f"\U0001F3C1 <b>TARGET:</b> <code>{tps[-1]:.5f}</code>  \u2022  "
+            f"<b>{pips[-1]:.0f} PIPS</b>"
+        )
+    lines += [
         "",
         "\U0001F4B0 <b>TAKE PROFITS</b>",
     ]
     for i, tp in enumerate(tps, start=1):
         medal = medals[i - 1] if i <= len(medals) else "\u2022"
         rr = rrs[i - 1] if i - 1 < len(rrs) else None
-        suffix = f"  \u2022  <b>1:{rr:g}</b>" if rr is not None else ""
-        lines.append(f"{medal} <b>TP{i}</b>  <code>{tp:.5f}</code>{suffix}")
+        pip = pips[i - 1] if i - 1 < len(pips) else None
+        pip_suffix = f"  \u2022  <b>+{pip:.0f} pips</b>" if pip is not None else ""
+        rr_suffix = f"  \u2022  <b>1:{rr:g}</b>" if rr is not None else ""
+        lines.append(f"{medal} <b>TP{i}</b>  <code>{tp:.5f}</code>{pip_suffix}{rr_suffix}")
 
     lines += [
         "",

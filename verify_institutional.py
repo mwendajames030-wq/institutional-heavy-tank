@@ -1,4 +1,4 @@
-"""Isolated verification of the institutional scanner, VP target gate and exact-R resolver."""
+"""Isolated verification of the scanner, dynamic 100+ pip target engine and partial-fill resolver."""
 
 from __future__ import annotations
 
@@ -76,7 +76,9 @@ def main() -> int:
     plan = build_trade_plan(setup, df, daily_df=_daily())
     assert plan is not None and validate_plan(plan)
     assert plan.runway_rr >= MIN_TARGET_RR
-    assert plan.take_profits[-1].price <= plan.vah + 1e-9
+    assert plan.target_pips >= 100.0 - 1e-6
+    assert all(tp.pips >= 100.0 - 1e-6 for tp in plan.take_profits)
+    assert len({round(tp.rr, 2) for tp in plan.take_profits}) == 4, "TP ladder is fixed-R"
 
     # Target too close -> abort.
     thin = _daily().copy()
@@ -111,7 +113,8 @@ def main() -> int:
         row = store.get_signal(sig_id)
         assert row["outcome"] == "win", dict(row)
         outcome = store.all_outcomes()[-1]
-        assert abs(float(outcome["r_multiple"]) - 5.0) < 1e-6, dict(outcome)
+        # TP1 pays 35% of 5R, then the runner is stopped at breakeven.
+        assert abs(float(outcome["r_multiple"]) - 1.75) < 1e-6, dict(outcome)
         assert engine.updates == 1
 
     # Pending confirmation: 5m retest held -> CONFIRMED; extreme breach -> fakeout.
@@ -165,7 +168,8 @@ def main() -> int:
     print("VERIFY_INSTITUTIONAL_OK")
     print(
         f"absorption_z={ab.volume_z:.2f} range_ratio={ab.range_ratio:.2f} "
-        f"target={plan.target_label} {plan.runway_rr:.2f}R"
+        f"target={plan.target_label} {plan.target_pips:.0f}pips {plan.runway_rr:.2f}R "
+        f"tp_rrs={[tp.rr for tp in plan.take_profits]}"
     )
     return 0
 

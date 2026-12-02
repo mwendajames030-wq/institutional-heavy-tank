@@ -78,8 +78,12 @@ divergence reading. Absorption = heavy volume + near-zero net delta + narrow
 body (passive side defending). An iceberg is modelled as repeated absorption in a
 tight band (a level refilling).
 
-**Volume profile.** POC / VAH / VAL with a 70% value area, used to enforce the
-"buy discount, sell premium" rule: longs are rejected above VAH, shorts below VAL.
+**Volume profile + dynamic targets.** POC / VAH / VAL with a 70% value area.
+The daily value area is one of three target references; the engine also reads
+confirmed daily swings and the remaining daily ADR. Every published target is
+at least 100 pips away, capped at 1.5x daily ADR, and the TP ladder is built in
+price space so its R multiples move with the instrument instead of being fixed
+at 1:2 / 1:3 / 1:4.
 
 **Online learning.** [River](https://github.com/online-ml/river) provides
 incremental models (`learn_one` / `predict_proba_one`). The `OnlineEdgeModel`
@@ -131,6 +135,8 @@ All knobs live in `config.py` and are overridable via `.env`:
 | `ACCOUNT_BALANCE` | Equity used for lot sizing when MT5 is absent. |
 | `MAX_RISK_PER_TRADE` | Fraction of equity risked per idea (default `0.005`). |
 | `MAX_DAILY_LOSS` | Daily circuit breaker (default `0.02`). |
+| `MIN_TARGET_PIPS` | First TP / target floor (default `100`). |
+| `MIN_TARGET_RR` | Target viability floor (default `1.8R`). |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Signal routing. |
 | `OPENAI_API_KEY` / `OLLAMA_BASE_URL` | LLM reviewer (optional). |
 
@@ -139,20 +145,19 @@ All knobs live in `config.py` and are overridable via `.env`:
 ## Signal format
 
 ```
-🟢 HEAVY TANK SIGNAL 🟢
-EURUSD  |  LONG  |  15m
+⚡ JTECH INSTITUTIONAL CONFIRMED ⚡
+EURUSD  •  BUY  •  15m
+🔥 ABSORPTION CONFIRMED AFTER 5M RETEST.
 
-Entry:  1.08420
-Stop:   1.08100
-TP1:    1.09060
-TP2:    1.10020
-TP3:    1.11620
-TP4:    1.14820
-Lots:   0.42
-Risk:   0.50%
-Score:  85/100
+🎯 ENTRY: 1.08420
+🛑 STOP LOSS: 1.08100
+🏁 TARGET: 1.10420  •  200 PIPS
 
-Sell-side liquidity swept at 1.0815; CHoCH bullish at 1.0850; price in discount zone ...
+💰 TAKE PROFITS
+🥇 TP1  1.09420  •  +100 pips  •  1:3.2
+🥈 TP2  1.09753  •  +133 pips  •  1:4.3
+🥉 TP3  1.10087  •  +167 pips  •  1:5.3
+🏆 TP4  1.10420  •  +200 pips  •  1:6.4
 ```
 
 ---

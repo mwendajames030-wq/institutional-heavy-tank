@@ -48,7 +48,7 @@ from config import (
 )
 from data_feed import get_macro_snapshot, get_ohlcv
 from order_flow import analyse_flow
-from risk_manager import build_trade_plan, validate_plan
+from risk_manager import build_trade_plan, pips_between, pip_size, validate_plan
 from scanner import atr, scan_symbol, setup_features
 from telegram_notifier import send_alert, send_trade_signal
 
@@ -427,26 +427,58 @@ def resolve_open_signals(
             continue
         tp_rrs = [abs(tp - entry) / stop_dist for tp in tp_prices]
 
+        # Partial-fill grading: TP1 pays its weight, then the runner's stop
+        # moves to breakeven. That is the only honest way to score a 100+ pip
+        # ladder without pretending the first partial is the whole trade.
+        base_weights = (0.35, 0.30, 0.20, 0.15)
+        weights = list(base_weights[: len(tp_prices)])
+        if len(weights) < len(tp_prices):
+            weights += [1.0] * (len(tp_prices) - len(weights))
+        weight_total = sum(weights)
+        weights = [w / weight_total for w in weights] if weight_total > 0 else []
+
         outcome: str | None = None
         r_multiple = 0.0
         tp_hit = 0
+        realised = 0.0
+        active_stop = sl
+        runner_at_breakeven = False
+        note = ""
+
         for bar in bars.itertuples():
             high = float(bar.high)
             low = float(bar.low)
+
+            # Stop is checked before targets on each bar: conservative when a
+            # candle spans both sides.
             if is_long:
-                if low <= sl:
-                    outcome, r_multiple = "loss", -1.0
-                    break
-                hits = [i for i, tp in enumerate(tp_prices) if high >= tp]
+                stopped = low <= active_stop
+                hit_levels = [i for i in range(tp_hit, len(tp_prices)) if high >= tp_prices[i]]
             else:
-                if high >= sl:
+                stopped = high >= active_stop
+                hit_levels = [i for i in range(tp_hit, len(tp_prices)) if low <= tp_prices[i]]
+
+            if stopped:
+                if tp_hit == 0:
                     outcome, r_multiple = "loss", -1.0
-                    break
-                hits = [i for i, tp in enumerate(tp_prices) if low <= tp]
-            if hits:
-                tp_hit = hits[0] + 1
-                outcome, r_multiple = "win", tp_rrs[hits[0]]
+                    note = "stopped before TP1"
+                else:
+                    outcome = "win" if realised > 0.05 else "breakeven"
+                    r_multiple = realised
+                    note = "runner stopped at breakeven"
                 break
+
+            if hit_levels:
+                for i in hit_levels:
+                    realised += weights[i] * tp_rrs[i]
+                    tp_hit = i + 1
+                if tp_hit == 1 and not runner_at_breakeven:
+                    active_stop = entry
+                    runner_at_breakeven = True
+                if tp_hit >= len(tp_prices):
+                    outcome, r_multiple = "win", realised
+                    note = "all take-profits filled"
+                    break
 
         if outcome is None:
             continue
@@ -472,7 +504,7 @@ def resolve_open_signals(
             signal_id=int(row["id"]),
             notes=(
                 f"auto-resolved from {len(bars)} bars after signal; "
-                f"{'TP' + str(tp_hit) if tp_hit else 'STOP'}"
+                f"partials={tp_hit}/4; {note}"
             ),
         )
         resolved += 1
@@ -587,14 +619,16 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
         store.resolve_pending(int(row["id"]), "DISCARDED", "invalid TP payload")
         return "discarded"
 
+    entry = float(row["entry"])
     send_trade_signal(
         symbol=row["symbol"],
         direction=row["direction"],
-        entry=float(row["entry"]),
+        entry=entry,
         sl=float(row["stop_loss"]),
         tps=tps,
         reasoning=row["reasoning"],
         tp_rrs=rrs,
+        tp_pips=[pips_between(row["symbol"], entry, tp) for tp in tps],
         lots=float(row["lots"]),
         risk_pct=float(row["risk_pct"]),
         score=int(row["score"]),
@@ -724,8 +758,10 @@ def _institutional_insight(setup, plan, macro: dict[str, float], verdict) -> str
     return (
         f"Aggressive {side} absorbed at {setup.absorption.extreme:.5f}. "
         f"VWAP at {setup.vwap:.5f} confirms {bias} bias. "
-        f"Target is Daily {plan.target_label} at {plan.target_price:.5f} "
-        f"({plan.runway_rr:.1f}R). DXY {dxy:+.2f}% | US10Y {yld:+.2f}%."
+        f"Target is {plan.target_label} at {plan.target_price:.5f} "
+        f"({plan.target_pips:.0f} pips / {plan.runway_rr:.1f}R). "
+        f"Daily ADR {plan.adr_pips:.0f} pips. "
+        f"DXY {dxy:+.2f}% | US10Y {yld:+.2f}%."
     )
 
 
@@ -858,17 +894,29 @@ def send_test_signal(cfg: Settings, store: Store) -> bool:
 
     entry = float(df["close"].iloc[-1])
     atr_val = float(atr(df, cfg.risk.atr_period).iloc[-1])
-    distance = max(1.5 * atr_val, entry * 0.0008)
+    pip = pip_size(symbol)
+    distance = max(1.2 * atr_val, entry * 0.0006)
     sl = entry - distance
-    ratios = cfg.risk.tp_ratios
-    tps = [entry + rr * distance for rr in ratios]
+    tp1_distance = max(cfg.risk.min_target_pips * pip, distance)
+    target_distance = max(cfg.risk.min_target_pips * pip, 3.0 * atr_val)
+    target_distance = max(target_distance, tp1_distance * 1.30)
+    gap = (target_distance - tp1_distance) / 3.0
+    tp_distances = [
+        tp1_distance,
+        tp1_distance + gap,
+        tp1_distance + 2 * gap,
+        target_distance,
+    ]
+    tps = [entry + dist for dist in tp_distances]
+    ratios = [round(dist / distance, 2) for dist in tp_distances]
+    tp_pips = [dist / pip for dist in tp_distances]
 
     macro = get_macro_snapshot()
     dxy = float(macro.get("DXY_pct", 0.0))
     yields = float(macro.get("US10Y_pct", 0.0))
     insight = (
-        f"DXY {dxy:+.2f}% | US10Y {yields:+.2f}% - "
-        "live engine preview broadcast."
+        f"Dynamic target {target_distance / pip:.0f} pips at {entry + target_distance:.5f}. "
+        f"DXY {dxy:+.2f}% | US10Y {yields:+.2f}% - live engine preview broadcast."
     )
 
     ok = send_trade_signal(
@@ -879,6 +927,7 @@ def send_test_signal(cfg: Settings, store: Store) -> bool:
         tps=tps,
         reasoning="JTECH premium format preview - live engine online.",
         tp_rrs=ratios,
+        tp_pips=tp_pips,
         lots=0.10,
         risk_pct=cfg.risk.max_risk_per_trade * 100,
         score=90,
