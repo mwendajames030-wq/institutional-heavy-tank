@@ -136,6 +136,15 @@ class AdaptiveEngine:
     # ---- learning ------------------------------------------------------ #
     def update(self, features: dict, r_multiple: float, symbol: str | None = None) -> bool:
         """Feed a resolved outcome back in. Returns True if drift was detected."""
+        # River's VectorDict only accepts real numbers. Drop anything that is
+        # not coercible so a stray label can never stop the learning loop.
+        clean: dict[str, float] = {}
+        for key, value in (features or {}).items():
+            try:
+                clean[str(key)] = float(value)
+            except (TypeError, ValueError):
+                continue
+        features = clean
         r_multiple = float(r_multiple)
         self.hedge.learn_one(features, r_multiple)
         self.updates += 1
