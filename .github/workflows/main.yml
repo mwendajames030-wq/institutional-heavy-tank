@@ -1,6 +1,7 @@
 name: Heavy Tank Institutional
 
 on:
+  # cron: every 5 minutes (GitHub minimum)
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
