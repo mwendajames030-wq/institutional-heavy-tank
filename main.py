@@ -29,6 +29,8 @@ import logging
 import signal as os_signal
 import sqlite3
 import sys
+
+import pandas as pd
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,6 +67,12 @@ CREATE TABLE IF NOT EXISTS signals (
     entry        REAL NOT NULL,
     stop_loss    REAL NOT NULL,
     take_profits TEXT NOT NULL,     -- JSON array
+    tp1          REAL,
+    tp2          REAL,
+    tp3          REAL,
+    tp4          REAL,
+    setup_type   TEXT,              -- e.g. JUDAS SWING / Standard Sweep
+    status       TEXT DEFAULT 'OPEN',
     lots         REAL NOT NULL,
     risk_pct     REAL NOT NULL,
     score        INTEGER NOT NULL,
@@ -110,8 +118,43 @@ class Store:
     def _migrate(self) -> None:
         """Add columns introduced after an older DB was created."""
         cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(signals)")}
-        if "features" not in cols:
-            self.conn.execute("ALTER TABLE signals ADD COLUMN features TEXT")
+        additions = {
+            "features": "TEXT",
+            "tp1": "REAL",
+            "tp2": "REAL",
+            "tp3": "REAL",
+            "tp4": "REAL",
+            "setup_type": "TEXT",
+            "status": "TEXT DEFAULT 'OPEN'",
+        }
+        for name, ddl in additions.items():
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE signals ADD COLUMN {name} {ddl}")
+
+        # Backfill TP columns and status for rows written before this schema.
+        rows = self.conn.execute(
+            "SELECT id, take_profits, outcome, status, tp1 FROM signals"
+        ).fetchall()
+        for row in rows:
+            tps: list[float] = []
+            try:
+                tps = [float(x) for x in json.loads(row["take_profits"] or "[]")]
+            except (TypeError, ValueError):
+                pass
+            updates = {}
+            for i in range(4):
+                key = f"tp{i + 1}"
+                if row[key] is None and i < len(tps):
+                    updates[key] = tps[i]
+            if row["status"] is None:
+                updates["status"] = "OPEN" if row["outcome"] is None else row["outcome"].upper()
+            if updates:
+                assignments = ", ".join(f"{k}=?" for k in updates)
+                self.conn.execute(
+                    f"UPDATE signals SET {assignments} WHERE id=?",
+                    (*updates.values(), row["id"]),
+                )
+        self.conn.commit()
 
     def log_event(self, level: str, message: str) -> None:
         self.conn.execute(
@@ -121,17 +164,22 @@ class Store:
         self.conn.commit()
 
     def log_signal(self, **kw) -> int:
+        tps = [float(x) for x in kw["take_profits"]]
+        padded = (tps + [None, None, None, None])[:4]
         cur = self.conn.execute(
             """INSERT INTO signals
                (ts_utc, symbol, direction, timeframe, entry, stop_loss, take_profits,
+                tp1, tp2, tp3, tp4, setup_type, status,
                 lots, risk_pct, score, confidence, reasoning, dry_run, features)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 kw["symbol"], kw["direction"], kw["timeframe"], kw["entry"],
-                kw["stop_loss"], json.dumps(kw["take_profits"]), kw["lots"],
-                kw["risk_pct"], kw["score"], kw["confidence"], kw["reasoning"],
-                int(kw["dry_run"]), json.dumps(kw.get("features") or {}),
+                kw["stop_loss"], json.dumps(tps), *padded,
+                kw.get("setup_type") or "SMC", "OPEN",
+                kw["lots"], kw["risk_pct"], kw["score"], kw["confidence"],
+                kw["reasoning"], int(kw["dry_run"]),
+                json.dumps(kw.get("features") or {}),
             ),
         )
         self.conn.commit()
@@ -158,8 +206,8 @@ class Store:
         )
         if signal_id is not None:
             self.conn.execute(
-                "UPDATE signals SET outcome=?, resolved_ts=? WHERE id=?",
-                (outcome, datetime.now(timezone.utc).isoformat(), signal_id),
+                "UPDATE signals SET outcome=?, resolved_ts=?, status=? WHERE id=?",
+                (outcome, datetime.now(timezone.utc).isoformat(), outcome.upper(), signal_id),
             )
         self.conn.commit()
         return int(cur.lastrowid)
@@ -206,6 +254,121 @@ class Store:
 
     def close(self) -> None:
         self.conn.close()
+
+
+# --------------------------------------------------------------------------- #
+#  Outcome resolution -> adaptive learning
+# --------------------------------------------------------------------------- #
+def resolve_open_signals(store: Store, engine: AdaptiveEngine, symbol: str, df) -> int:
+    """
+    Grade every OPEN signal for `symbol` against the bars printed since entry.
+
+    WIN  = TP1 touched before the stop (r_multiple = TP1 distance in R).
+    LOSS = stop touched first (r_multiple = -1). If a bar spans both, the loss
+    is taken conservatively so the model never learns from optimistic fills.
+
+    Each resolution is written to `trade_outcomes` and fed straight into the
+    adaptive engine, which persists its state after every update.
+    """
+    if df is None or df.empty:
+        return 0
+
+    rows = store.conn.execute(
+        "SELECT * FROM signals WHERE symbol=? AND status='OPEN' ORDER BY id",
+        (symbol,),
+    ).fetchall()
+
+    index = df.index
+    if getattr(index, "tz", None) is not None:
+        index_cmp = index.tz_convert("UTC").tz_localize(None)
+    else:
+        index_cmp = index
+
+    resolved = 0
+    for row in rows:
+        try:
+            sig_ts = pd.Timestamp(row["ts_utc"])
+            if sig_ts.tzinfo is not None:
+                sig_ts = sig_ts.tz_convert("UTC").tz_localize(None)
+        except (TypeError, ValueError):
+            continue
+
+        bars = df[index_cmp > sig_ts]
+        if bars.empty:
+            continue
+
+        entry = float(row["entry"])
+        sl = float(row["stop_loss"])
+        direction = row["direction"].lower()
+        is_long = direction == "long"
+
+        tp1 = row["tp1"]
+        if tp1 is None:
+            try:
+                tp1 = float(json.loads(row["take_profits"] or "[]")[0])
+            except (TypeError, ValueError, IndexError):
+                continue
+        tp1 = float(tp1)
+
+        outcome: str | None = None
+        for bar in bars.itertuples():
+            high = float(bar.high)
+            low = float(bar.low)
+            if is_long:
+                hit_sl = low <= sl
+                hit_tp = high >= tp1
+            else:
+                hit_sl = high >= sl
+                hit_tp = low <= tp1
+            if hit_sl:
+                outcome = "loss"
+                break
+            if hit_tp:
+                outcome = "win"
+                break
+
+        if outcome is None:
+            continue
+
+        if outcome == "win":
+            distance = abs(entry - sl)
+            r_multiple = abs(tp1 - entry) / distance if distance else 1.0
+        else:
+            r_multiple = -1.0
+
+        try:
+            features = json.loads(row["features"] or "{}")
+        except (TypeError, ValueError):
+            features = {}
+
+        drifted = False
+        try:
+            drifted = engine.update(features, r_multiple, symbol=symbol)
+        except Exception as exc:  # noqa: BLE001 - never let one bad row kill the scan
+            log.exception("%s: adaptive update failed - %s", symbol, exc)
+            store.log_event("error", f"{symbol}: adaptive update failed: {exc}")
+
+        store.log_outcome(
+            symbol=symbol,
+            direction=direction,
+            outcome=outcome,
+            r_multiple=r_multiple,
+            features=features,
+            signal_id=int(row["id"]),
+            notes=f"auto-resolved from {len(bars)} bars after signal",
+        )
+        resolved += 1
+
+        log.info(
+            "ENGINE LEARNED | signal=%s %s %s %.2fR | updates=%d drift_events=%d "
+            "dominant=%s weights=%s%s",
+            row["id"], symbol, outcome.upper(), r_multiple,
+            engine.updates, engine.drift_events, engine.dominant_expert,
+            {k: round(float(v), 4) for k, v in engine.hedge.weights.items()},
+            " | DRIFT" if drifted else "",
+        )
+
+    return resolved
 
 
 # --------------------------------------------------------------------------- #
@@ -316,6 +479,12 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 log.warning("%s: insufficient data (%d bars)", symbol, len(df))
                 continue
 
+            try:
+                resolve_open_signals(store, engine, symbol, df)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("%s: outcome resolution failed - %s", symbol, exc)
+                store.log_event("error", f"{symbol}: outcome resolution failed: {exc}")
+
             setup = scan_symbol(symbol, df, engine=engine)
             if setup is None:
                 log.info("%s: no confluence setup", symbol)
@@ -375,6 +544,7 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 score=setup.score,
                 confidence=verdict.confidence,
                 reasoning=reasoning,
+                setup_type=setup.pattern,
                 dry_run=cfg.dry_run,
                 features=features,
             )
