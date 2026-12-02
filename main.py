@@ -332,7 +332,10 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 log.info("%s: rejected at risk stage", symbol)
                 continue
 
-            if not ignore_session and not in_macro_window():
+            # 20-minute macro timing is always enforced for live entries;
+            # --force-run only bypasses the kill-zone gate. The explicit
+            # --test-signal broadcast is the only caller that skips it.
+            if not in_macro_window():
                 log.info("%s: Outside 20m Macro - entry skipped", symbol)
                 continue
 
