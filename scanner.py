@@ -98,6 +98,21 @@ class Setup:
     vp: VolumeProfile
     zones: list[Zone] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    confidence: float = 0.0   # filled by the adaptive engine
+
+    @property
+    def confluence_count(self) -> int:
+        """How many independent confluence factors agree (sweep + MSS = 2)."""
+        count = 2  # a Setup always carries a sweep and a structure shift
+        count += 1 if any(z.kind == "fvg" for z in self.zones) else 0
+        count += 1 if any(z.kind == "ob" for z in self.zones) else 0
+        count += 1 if self.vp.position in ("discount", "premium") else 0
+        return count
+
+    @property
+    def prior_confidence(self) -> float:
+        """Deterministic prior from the confluence count before ML adjustment."""
+        return max(0.0, min(1.0, 0.45 + 0.15 * self.confluence_count))
 
     @property
     def score(self) -> int:
@@ -108,6 +123,29 @@ class Setup:
         s += 10 if any(z.kind == "ob" for z in self.zones) else 0
         s += 10 if self.structure.is_choch else 0
         return min(s, 100)
+
+
+def setup_features(
+    setup: Setup,
+    flow=None,
+    macro: dict[str, float] | None = None,
+) -> dict:
+    """Feature dict shared by the scanner gate and `update_outcome.py` training."""
+    macro = macro or {}
+    return {
+        "score": setup.score / 100.0,
+        "confluence": float(setup.confluence_count),
+        "is_choch": float(setup.structure.is_choch),
+        "vp_extreme": 1.0 if setup.vp.position in ("discount", "premium") else 0.0,
+        "n_zones": float(len(setup.zones)),
+        "has_fvg": float(any(z.kind == "fvg" for z in setup.zones)),
+        "has_ob": float(any(z.kind == "ob" for z in setup.zones)),
+        "cvd_slope": float(getattr(flow, "cvd_slope", 0.0) or 0.0),
+        "flow_agrees": float(flow is not None and getattr(flow, "bias", "neutral") == setup.bias),
+        "dxy_pct": float(macro.get("DXY_pct", 0.0)),
+        "us10y_pct": float(macro.get("US10Y_pct", 0.0)),
+        "direction_long": 1.0 if setup.direction == "long" else 0.0,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -343,15 +381,64 @@ def volume_profile(df: pd.DataFrame, bins: int | None = None) -> VolumeProfile |
 # --------------------------------------------------------------------------- #
 #  Confluence engine
 # --------------------------------------------------------------------------- #
-def _bar_index_of(df: pd.DataFrame, target: StructureBreak | Sweep) -> int:
-    return target.index
+def _synthetic_sweep(df: pd.DataFrame, brk: StructureBreak) -> Sweep:
+    """Represent a structure-only setup when no clean sweep preceded the break."""
+    lo = max(brk.index - 10, 0)
+    if brk.direction == "bullish":
+        extreme = float(df["low"].iloc[lo : brk.index + 1].min())
+    else:
+        extreme = float(df["high"].iloc[lo : brk.index + 1].max())
+    return Sweep(brk.index, brk.direction, brk.level, extreme)
 
 
-def scan_symbol(symbol: str, df: pd.DataFrame) -> Setup | None:
+def _candidates(
+    df: pd.DataFrame,
+    breaks: list[StructureBreak],
+    sweeps: list[Sweep],
+) -> list[tuple[Sweep, StructureBreak, bool]]:
     """
-    Full detection pass for one instrument. Returns the strongest fresh Setup or
-    None. A setup requires, at minimum, a liquidity sweep AND a structure shift
-    in the same direction, with price on the correct side of the value area.
+    Build recent (sweep, structure) candidates. Returns tuples of
+    (sweep, break, synthetic_sweep). Prefers sweep-confirmed setups; falls back
+    to structure-only candidates so the relaxed test pipeline can fire.
+    """
+    n = len(df)
+    cutoff = n - 40
+    out: list[tuple[Sweep, StructureBreak, bool]] = []
+
+    # Preferred: a sweep with a confirming MSS within 20 bars.
+    for sweep in reversed(sweeps):
+        if sweep.index < cutoff:
+            break
+        confs = [
+            b for b in breaks
+            if b.direction == sweep.direction
+            and 0 <= b.index - sweep.index <= 20
+            and b.index >= cutoff
+        ]
+        if confs:
+            out.append((sweep, confs[-1], False))
+
+    # Fallback: a recent break with no matching sweep -> synthetic sweep.
+    recent_breaks = [b for b in breaks if b.index >= n - 25]
+    if recent_breaks:
+        b = recent_breaks[-1]
+        has_sweep = any(
+            s.direction == b.direction and b.index - 40 <= s.index <= b.index
+            for s in sweeps
+        )
+        if not has_sweep:
+            out.append((_synthetic_sweep(df, b), b, True))
+
+    return out
+
+
+def scan_symbol(symbol: str, df: pd.DataFrame, engine=None) -> Setup | None:
+    """
+    Full detection pass for one instrument.
+
+    Relaxed for the initial pipeline test: a setup needs at least
+    `min_confluence` factors and must clear the adaptive confidence gate
+    (`min_confidence`, default 0.55) when an `AdaptiveEngine` is supplied.
     """
     if df is None or len(df) < 50:
         return None
@@ -363,46 +450,26 @@ def scan_symbol(symbol: str, df: pd.DataFrame) -> Setup | None:
         return None
 
     breaks = detect_structure(df, swings)
+    if not breaks:
+        return None
     fvgs = detect_fvgs(df, atr_series)
     obs = detect_order_blocks(df, breaks, atr_series)
     sweeps = detect_sweeps(df, swings)
     vp = volume_profile(df)
-    if vp is None or not breaks or not sweeps:
+    if vp is None:
         return None
 
-    last_sweep: Sweep | None = None
-    last_break: StructureBreak | None = None
-
-    # Walk sweeps newest -> oldest and take the first one that has a confirming
-    # structure shift within 10 bars after it. The confirmation must itself be
-    # recent (last 15 bars) so we only surface fresh, actionable setups.
-    recent_cutoff = len(df) - 15
-    for sweep in reversed(sweeps):
-        if sweep.index < recent_cutoff:
-            break
-        confirmations = [
-            b for b in breaks
-            if b.direction == sweep.direction
-            and 0 <= b.index - sweep.index <= 10
-        ]
-        if confirmations:
-            last_sweep = sweep
-            last_break = confirmations[-1]
-            break
-
-    if last_sweep is None or last_break is None:
+    candidates = _candidates(df, breaks, sweeps)
+    if not candidates:
         return None
+
+    # Freshest candidate wins.
+    last_sweep, last_break, synthetic = max(candidates, key=lambda c: c[1].index)
 
     bias = last_sweep.direction  # "bullish" | "bearish"
     direction = "long" if bias == "bullish" else "short"
 
-    # Value-area positioning filter: buy discount, sell premium.
-    if direction == "long" and vp.position == "premium":
-        return None
-    if direction == "short" and vp.position == "discount":
-        return None
-
-    # Attach nearby, unmitigated zones that overlap the value-area region.
+    # Value-area positioning is now a scoring factor, not a hard reject.
     region_lo, region_hi = sorted((vp.val, vp.vah))
     relevant_zones = [
         z for z in (*fvgs, *obs)
@@ -413,7 +480,9 @@ def scan_symbol(symbol: str, df: pd.DataFrame) -> Setup | None:
     ]
 
     notes = [
-        f"{'Sell' if bias == 'bullish' else 'Buy'}-side liquidity swept at {last_sweep.level:.5f}",
+        ("Structure-only break at " if synthetic else
+         f"{'Sell' if bias == 'bullish' else 'Buy'}-side liquidity swept at ")
+        + f"{last_sweep.level:.5f}",
         f"{'CHoCH' if last_break.is_choch else 'BOS'} {bias} at {last_break.level:.5f}",
         f"Price in {vp.position} zone (POC {vp.poc:.5f})",
     ]
@@ -421,18 +490,33 @@ def scan_symbol(symbol: str, df: pd.DataFrame) -> Setup | None:
         notes.append(f"{sum(z.kind == 'fvg' for z in relevant_zones)} FVG / "
                      f"{sum(z.kind == 'ob' for z in relevant_zones)} OB in confluence")
 
-    entry = float(df['close'].iloc[-1])
-    return Setup(
+    setup = Setup(
         symbol=symbol,
         direction=direction,
         bias=bias,
-        entry=entry,
+        entry=float(df["close"].iloc[-1]),
         sweep=last_sweep,
         structure=last_break,
         vp=vp,
         zones=relevant_zones,
         notes=notes,
     )
+
+    # Relaxed confluence threshold (default 2).
+    if setup.confluence_count < cfg.min_confluence:
+        return None
+
+    # Adaptive confidence gate.
+    if engine is not None:
+        setup.confidence = engine.confidence(setup_features(setup), setup.prior_confidence)
+        if setup.confidence < cfg.min_confidence:
+            log.info("%s: confidence %.2f below %.2f - aborting",
+                     symbol, setup.confidence, cfg.min_confidence)
+            return None
+    else:
+        setup.confidence = setup.prior_confidence
+
+    return setup
 
 
 if __name__ == "__main__":  # pragma: no cover - manual smoke test

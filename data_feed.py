@@ -138,6 +138,12 @@ def _biquote_frames(symbol: str, timeframe: str, bars: int) -> pd.DataFrame:
 _YF_MAP = {"DXY": "DX-Y.NYB", "US10Y": "^TNX"}
 
 
+def _is_yf_symbol(symbol: str) -> bool:
+    """Yahoo Finance tickers used by the expanded 31-asset basket."""
+    s = symbol.upper()
+    return s.endswith("=X") or s.endswith("=F") or s.endswith("-USD") or s in _YF_MAP
+
+
 def _yfinance_frames(symbol: str, timeframe: str, bars: int) -> pd.DataFrame:
     try:
         import yfinance as yf
@@ -186,14 +192,15 @@ def get_ohlcv(symbol: str, timeframe: str | None = None, bars: int | None = None
     timeframe = timeframe or settings.timeframe
     bars = bars or settings.bars
 
+    # Yahoo-style tickers (EURUSD=X, GC=F, BTC-USD, DXY, US10Y) go straight to
+    # yfinance; the biquote/MT5 endpoints don't understand these symbols.
+    if _is_yf_symbol(symbol):
+        return _yfinance_frames(symbol, timeframe, bars)
+
     for fetcher in (_mt5_frames, _biquote_frames):
         df = fetcher(symbol, timeframe, bars)
         if not df.empty:
             return df
-
-    # Macro instruments only exist reliably on yfinance.
-    if symbol in _YF_MAP:
-        return _yfinance_frames(symbol, timeframe, bars)
 
     log.warning("No data for %s (%s) from any source", symbol, timeframe)
     return _empty()

@@ -18,16 +18,15 @@ The LLM is never on the critical path: a timeout or missing key just skips it.
 from __future__ import annotations
 
 import logging
-import pickle
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 
 import requests
 
+from adaptive import AdaptiveEngine
 from config import settings
 from order_flow import FlowState
-from scanner import Setup
+from scanner import Setup, setup_features
 
 log = logging.getLogger("heavy_tank.ai")
 
@@ -44,82 +43,11 @@ class Verdict:
 
 
 # --------------------------------------------------------------------------- #
-#  Online edge model (River) - learns from every resolved trade
+#  Adaptive engine (River) - ADWIN drift + Hedge expert ensemble
 # --------------------------------------------------------------------------- #
-class OnlineEdgeModel:
-    """
-    Incremental logistic regression over setup features. Predicts P(win) before
-    the trade opens and is updated with the realised label afterwards. Persisted
-    to disk so learning survives restarts.
-
-    River is imported lazily; if it is not installed the model abstains (returns
-    0.5) instead of breaking the loop.
-    """
-
-    def __init__(self, path: Path | None = None):
-        self.path = path or Path(__file__).resolve().parent / "edge_model.pkl"
-        self._model = None
-        self._init_model()
-
-    def _init_model(self) -> None:
-        try:
-            from river import compose, linear_model, preprocessing  # type: ignore
-        except Exception:  # noqa: BLE001
-            log.info("River not installed - edge model abstains")
-            return
-        self._model = compose.Pipeline(
-            preprocessing.StandardScaler(),
-            linear_model.LogisticRegression(optimizer=None),
-        )
-        self._load()
-
-    def _features(self, setup: Setup, flow: FlowState | None, macro: dict[str, float]) -> dict[str, float]:
-        return {
-            "score": setup.score / 100.0,
-            "is_choch": float(setup.structure.is_choch),
-            "vp_discount_or_premium": 1.0 if setup.vp.position != "value" else 0.0,
-            "n_zones": float(len(setup.zones)),
-            "cvd_slope": float(flow.cvd_slope) if flow else 0.0,
-            "flow_agrees": float(flow is not None and flow.bias == setup.bias),
-            "dxy_pct": float(macro.get("DXY_pct", 0.0)),
-            "us10y_pct": float(macro.get("US10Y_pct", 0.0)),
-            "direction_long": 1.0 if setup.direction == "long" else 0.0,
-        }
-
-    def predict(self, setup: Setup, flow: FlowState | None, macro: dict[str, float]) -> float:
-        if self._model is None:
-            return 0.5
-        try:
-            proba = self._model.predict_proba_one(self._features(setup, flow, macro))
-            return float(proba.get(True, 0.5))
-        except Exception as exc:  # noqa: BLE001
-            log.debug("edge predict failed: %s", exc)
-            return 0.5
-
-    def learn(self, setup: Setup, flow: FlowState | None, macro: dict[str, float], won: bool) -> None:
-        if self._model is None:
-            return
-        try:
-            self._model.learn_one(self._features(setup, flow, macro), won)
-            self._save()
-        except Exception as exc:  # noqa: BLE001
-            log.debug("edge learn failed: %s", exc)
-
-    def _load(self) -> None:
-        if self._model is None or not self.path.exists():
-            return
-        try:
-            with self.path.open("rb") as fh:
-                self._model = pickle.load(fh)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Could not load edge model (%s) - starting fresh", exc)
-
-    def _save(self) -> None:
-        try:
-            with self.path.open("wb") as fh:
-                pickle.dump(self._model, fh)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("Could not persist edge model: %s", exc)
+# The implementation lives in adaptive.py, which imports River unconditionally
+# (a missing River install is a hard crash by design). The engine is created in
+# main.py and shared by the scanner gate and the veto below.
 
 
 # --------------------------------------------------------------------------- #
@@ -145,7 +73,11 @@ def _news_veto(setup: Setup) -> tuple[bool, str | None]:
     if isinstance(events, dict):
         events = events.get("events", [])
 
-    leg = {setup.symbol[:3].upper(), setup.symbol[3:6].upper()}
+    base = setup.symbol.upper()
+    for suffix in ("=X", "=F", "-USD"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    leg = {base[:3], base[3:6]}
     now = datetime.now(timezone.utc)
 
     for ev in events:
@@ -180,16 +112,19 @@ def _macro_veto(setup: Setup, macro: dict[str, float]) -> tuple[bool, str | None
     dxy = macro.get("DXY_pct", 0.0)
     yields = macro.get("US10Y_pct", 0.0)
     sym = setup.symbol.upper()
+    for suffix in ("=X", "=F", "-USD"):
+        if sym.endswith(suffix):
+            sym = sym[: -len(suffix)]
     long = setup.direction == "long"
     threshold = 0.05  # percent move considered directional
 
     dxy_up, dxy_down = dxy > threshold, dxy < -threshold
 
-    if sym.startswith("XAU"):
+    if sym.startswith("XAU") or sym in {"GC", "SI"}:
         if long and (dxy_up or yields > threshold):
-            return True, f"Long gold vs rising DXY ({dxy:+.2f}%) / yields ({yields:+.2f}%)"
+            return True, f"Long metal vs rising DXY ({dxy:+.2f}%) / yields ({yields:+.2f}%)"
         if not long and (dxy_down or yields < -threshold):
-            return True, f"Short gold vs falling DXY ({dxy:+.2f}%) / yields ({yields:+.2f}%)"
+            return True, f"Short metal vs falling DXY ({dxy:+.2f}%) / yields ({yields:+.2f}%)"
         return False, None
 
     if sym.endswith("JPY"):
@@ -261,7 +196,7 @@ def review_setup(
     setup: Setup,
     flow: FlowState | None,
     macro: dict[str, float],
-    edge_model: OnlineEdgeModel | None = None,
+    engine: AdaptiveEngine | None = None,
 ) -> Verdict:
     reasons: list[str] = []
     confidence = 0.5
@@ -288,12 +223,18 @@ def review_setup(
         if flow.iceberg:
             reasons.append(f"iceberg @ {flow.iceberg_level}")
 
-    if edge_model is not None:
-        p_win = edge_model.predict(setup, flow, macro)
-        confidence = 0.6 * confidence + 0.4 * p_win
-        reasons.append(f"online edge P(win)={p_win:.2f}")
-        if p_win < 0.45:
-            reasons.append("VETO: online edge below 0.45")
+    if engine is not None:
+        feats = setup_features(setup, flow, macro)
+        conf = engine.confidence(feats, setup.prior_confidence)
+        confidence = 0.5 * confidence + 0.5 * conf
+        reasons.append(
+            f"adaptive confidence={conf:.2f} "
+            f"(drift_events={engine.drift_events}, expert={engine.dominant_expert})"
+        )
+        if conf < settings.scanner.min_confidence:
+            reasons.append(
+                f"VETO: confidence {conf:.2f} < {settings.scanner.min_confidence:.2f}"
+            )
             return Verdict(False, confidence, reasons)
 
     llm_comment = _llm_review(setup, flow, macro)

@@ -53,12 +53,23 @@ class TradePlan:
         return self.take_profits[0].rr if self.take_profits else 0.0
 
 
-def _contract_size(symbol: str) -> float:
+def _base(symbol: str) -> str:
+    """Normalise broker/yfinance tickers: EURUSD=X -> EURUSD, GC=F -> GC, BTC-USD -> BTC."""
     s = symbol.upper()
-    if s.startswith("XAU"):
+    for suffix in ("=X", "=F", "-USD"):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+    return s
+
+
+def _contract_size(symbol: str) -> float:
+    s = _base(symbol)
+    if s.startswith("XAU") or s == "GC":
         return 100.0
-    if s.startswith("XAG"):
+    if s.startswith("XAG") or s == "SI":
         return 5_000.0
+    if s in {"BTC", "ETH"}:
+        return 1.0
     if s in {"US500", "US30", "NAS100", "GER40", "UK100"}:
         return 1.0
     return 100_000.0  # standard FX lot
@@ -66,8 +77,8 @@ def _contract_size(symbol: str) -> float:
 
 def _value_per_price_unit(symbol: str, price: float) -> float:
     """USD P&L for a 1.0 price-unit move on one lot."""
-    s = symbol.upper()
-    contract = _contract_size(s)
+    s = _base(symbol)
+    contract = _contract_size(symbol)
     if s.endswith("JPY") and not s.startswith("X"):
         # Quote is JPY; convert back to USD using the current rate.
         return contract / max(price, 1e-9)
@@ -75,8 +86,8 @@ def _value_per_price_unit(symbol: str, price: float) -> float:
 
 
 def _pip(symbol: str) -> float:
-    s = symbol.upper()
-    if s.startswith("XAU"):
+    s = _base(symbol)
+    if s.startswith("XAU") or s == "GC":
         return 0.1
     if s.endswith("JPY"):
         return 0.01
@@ -131,6 +142,10 @@ def build_trade_plan(
     else:
         pools = [s.price for s in swings if s.kind == "low" and s.price < setup.entry]
         target = max(pools) if pools else float(df["low"].iloc[-50:].min())
+    # Ignore pools sitting almost on top of entry - they are noise, not runway.
+    pools = [p for p in pools if abs(p - setup.entry) >= 1.0 * stop_distance]
+    if pools:
+        target = min(pools) if long else max(pools)
     runway_rr = abs(target - setup.entry) / stop_distance if stop_distance else 0.0
 
     if runway_rr < cfg.min_rr:

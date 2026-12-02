@@ -86,6 +86,8 @@ class ScannerConfig:
     ob_displacement_atr: float = 1.2       # displacement leg for an order block
     sweep_lookback: int = 20               # bars to search for the swept level
     vp_bins: int = 50                      # volume-profile resolution
+    min_confluence: int = 2                # relaxed for initial pipeline test
+    min_confidence: float = 0.55           # abort below this adaptive confidence
 
 
 @dataclass(frozen=True)
@@ -113,8 +115,18 @@ class LLMConfig:
 
 @dataclass(frozen=True)
 class Settings:
-    # instrument basket
-    symbols: tuple[str, ...] = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
+    # instrument basket: 28 FX majors/crosses + Gold + Silver + Bitcoin
+    # (yfinance tickers; data_feed routes them to the Yahoo feed)
+    symbols: tuple[str, ...] = (
+        "EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X",
+        "USDCAD=X", "USDCHF=X", "NZDUSD=X", "EURGBP=X",
+        "EURJPY=X", "EURCHF=X", "EURAUD=X", "EURCAD=X",
+        "EURNZD=X", "GBPJPY=X", "GBPCHF=X", "GBPAUD=X",
+        "GBPCAD=X", "GBPNZD=X", "AUDJPY=X", "AUDCHF=X",
+        "AUDCAD=X", "AUDNZD=X", "NZDJPY=X", "NZDCHF=X",
+        "NZDCAD=X", "CADJPY=X", "CADCHF=X", "CHFJPY=X",
+        "GC=F", "SI=F", "BTC-USD",
+    )
     macro_symbols: tuple[str, ...] = ("DXY", "US10Y")
     timeframe: str = "15m"
     bars: int = 300
@@ -147,6 +159,7 @@ def load_settings() -> Settings:
     risk = RiskConfig(
         max_risk_per_trade=_env_float("MAX_RISK_PER_TRADE", RiskConfig.max_risk_per_trade),
         max_daily_loss=_env_float("MAX_DAILY_LOSS", RiskConfig.max_daily_loss),
+        min_rr=_env_float("MIN_RR", RiskConfig.min_rr),
     )
 
     return Settings(

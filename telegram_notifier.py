@@ -31,6 +31,15 @@ _DIRECTION_EMOJI = {"long": "\U0001F7E2", "short": "\U0001F534"}  # green/red ci
 _BIAS_EMOJI = {"bullish": "\u25B2", "bearish": "\u25BC"}
 
 
+def _pretty(symbol: str) -> str:
+    """Readable label for broker/yfinance tickers."""
+    s = symbol.upper()
+    for suffix in ("=X", "=F", "-USD"):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+    return {"GC": "XAUUSD", "SI": "XAGUSD", "BTC": "BTCUSD"}.get(s, s)
+
+
 def _post(text: str, parse_mode: str = "HTML") -> bool:
     if not settings.telegram.enabled:
         log.info("[telegram-disabled] %s", text.replace("<b>", "").replace("</b>", ""))
@@ -83,7 +92,7 @@ def send_trade_signal(
 
     lines = [
         f"{emoji} <b>HEAVY TANK SIGNAL</b> {emoji}",
-        f"<b>{symbol}</b>  |  {dir_label}  |  {tf}",
+        f"<b>{_pretty(symbol)}</b>  |  {dir_label}  |  {tf}",
         "",
         f"Entry:  <code>{entry:.5f}</code>",
         f"Stop:   <code>{sl:.5f}</code>",

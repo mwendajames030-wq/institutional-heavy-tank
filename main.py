@@ -32,12 +32,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ai_brain import OnlineEdgeModel, review_setup
+from adaptive import AdaptiveEngine
+from ai_brain import review_setup
 from config import KILL_ZONES, Settings, load_settings
 from data_feed import get_macro_snapshot, get_ohlcv
 from order_flow import analyse_flow
 from risk_manager import build_trade_plan, validate_plan
-from scanner import scan_symbol
+from scanner import scan_symbol, setup_features
 from telegram_notifier import send_alert, send_trade_signal
 
 log = logging.getLogger("heavy_tank")
@@ -61,8 +62,21 @@ CREATE TABLE IF NOT EXISTS signals (
     confidence   REAL NOT NULL,
     reasoning    TEXT NOT NULL,
     dry_run      INTEGER NOT NULL,
+    features     TEXT,              -- JSON of the adaptive feature vector
     outcome      TEXT,              -- NULL until resolved (win/loss/breakeven)
     resolved_ts  TEXT
+);
+CREATE TABLE IF NOT EXISTS trade_outcomes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_utc      TEXT NOT NULL,
+    signal_id   INTEGER,
+    symbol      TEXT NOT NULL,
+    direction   TEXT NOT NULL,
+    outcome     TEXT NOT NULL,      -- win / loss / breakeven
+    r_multiple  REAL NOT NULL,
+    features    TEXT,
+    notes       TEXT,
+    FOREIGN KEY (signal_id) REFERENCES signals(id)
 );
 CREATE TABLE IF NOT EXISTS events (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,7 +95,14 @@ class Store:
         self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after an older DB was created."""
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(signals)")}
+        if "features" not in cols:
+            self.conn.execute("ALTER TABLE signals ADD COLUMN features TEXT")
 
     def log_event(self, level: str, message: str) -> None:
         self.conn.execute(
@@ -94,18 +115,53 @@ class Store:
         cur = self.conn.execute(
             """INSERT INTO signals
                (ts_utc, symbol, direction, timeframe, entry, stop_loss, take_profits,
-                lots, risk_pct, score, confidence, reasoning, dry_run)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                lots, risk_pct, score, confidence, reasoning, dry_run, features)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 kw["symbol"], kw["direction"], kw["timeframe"], kw["entry"],
                 kw["stop_loss"], json.dumps(kw["take_profits"]), kw["lots"],
                 kw["risk_pct"], kw["score"], kw["confidence"], kw["reasoning"],
-                int(kw["dry_run"]),
+                int(kw["dry_run"]), json.dumps(kw.get("features") or {}),
             ),
         )
         self.conn.commit()
         return int(cur.lastrowid)
+
+    def log_outcome(
+        self,
+        symbol: str,
+        direction: str,
+        outcome: str,
+        r_multiple: float,
+        features: dict | None = None,
+        signal_id: int | None = None,
+        notes: str = "",
+    ) -> int:
+        cur = self.conn.execute(
+            """INSERT INTO trade_outcomes
+               (ts_utc, signal_id, symbol, direction, outcome, r_multiple, features, notes)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                datetime.now(timezone.utc).isoformat(), signal_id, symbol, direction,
+                outcome, r_multiple, json.dumps(features or {}), notes,
+            ),
+        )
+        if signal_id is not None:
+            self.conn.execute(
+                "UPDATE signals SET outcome=?, resolved_ts=? WHERE id=?",
+                (outcome, datetime.now(timezone.utc).isoformat(), signal_id),
+            )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def get_signal(self, signal_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM signals WHERE id=?", (signal_id,)
+        ).fetchone()
+
+    def all_outcomes(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM trade_outcomes ORDER BY id").fetchall()
 
     def was_recent(self, symbol: str, direction: str, minutes: int = _SIGNAL_COOLDOWN_MIN) -> bool:
         row = self.conn.execute(
@@ -158,7 +214,7 @@ def active_session(now: datetime | None = None) -> str | None:
 # --------------------------------------------------------------------------- #
 #  One pass of the tank
 # --------------------------------------------------------------------------- #
-def run_pass(cfg: Settings, store: Store, edge: OnlineEdgeModel, ignore_session: bool = False) -> list[dict]:
+def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session: bool = False) -> list[dict]:
     emitted: list[dict] = []
 
     session = active_session()
@@ -186,13 +242,13 @@ def run_pass(cfg: Settings, store: Store, edge: OnlineEdgeModel, ignore_session:
                 log.warning("%s: insufficient data (%d bars)", symbol, len(df))
                 continue
 
-            setup = scan_symbol(symbol, df)
+            setup = scan_symbol(symbol, df, engine=engine)
             if setup is None:
                 log.info("%s: no confluence setup", symbol)
                 continue
 
             flow = analyse_flow(df)
-            verdict = review_setup(setup, flow, macro, edge)
+            verdict = review_setup(setup, flow, macro, engine)
             if not verdict.approved:
                 log.info("%s: vetoed - %s", symbol, "; ".join(verdict.reasons))
                 store.log_event("info", f"{symbol} veto: {verdict.reasons}")
@@ -208,6 +264,7 @@ def run_pass(cfg: Settings, store: Store, edge: OnlineEdgeModel, ignore_session:
                 continue
 
             reasoning = "; ".join(setup.notes + verdict.reasons)
+            features = setup_features(setup, flow, macro)
             send_trade_signal(
                 symbol=plan.symbol,
                 direction=plan.direction,
@@ -234,6 +291,7 @@ def run_pass(cfg: Settings, store: Store, edge: OnlineEdgeModel, ignore_session:
                 confidence=verdict.confidence,
                 reasoning=reasoning,
                 dry_run=cfg.dry_run,
+                features=features,
             )
             emitted.append({"id": sig_id, "symbol": symbol, "direction": plan.direction,
                             "entry": plan.entry, "sl": plan.stop_loss,
@@ -291,8 +349,12 @@ def main(argv: list[str] | None = None) -> int:
         args.once = True
 
     store = Store(cfg.sqlite_path)
-    edge = OnlineEdgeModel()
-    store.log_event("info", f"Tank start | dry_run={cfg.dry_run} | symbols={cfg.symbols}")
+    engine = AdaptiveEngine(path=Path(__file__).resolve().parent / "adaptive_engine.pkl")
+    store.log_event(
+        "info",
+        f"Tank start | dry_run={cfg.dry_run} | symbols={len(cfg.symbols)} | "
+        f"engine_updates={engine.updates}",
+    )
 
     stop = {"run": True}
     _install_signal_handlers(stop)
@@ -302,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             run_pass(
                 cfg,
                 store,
-                edge,
+                engine,
                 ignore_session=args.ignore_session or args.force_run,
             )
             if args.once:

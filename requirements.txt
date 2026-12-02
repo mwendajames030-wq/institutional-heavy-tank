@@ -5,9 +5,8 @@ scikit-learn>=1.4
 ta>=0.11
 
 # ---- Online (incremental) machine learning ----
-# River 0.27 requires Python >= 3.11; on 3.10 it is skipped and the edge
-# model abstains (the deterministic confluence + macro rules still run).
-river>=0.21; python_version >= "3.11"
+# River is MANDATORY. On Python < 3.11 the install will fail loudly by design.
+river>=0.21.0
 
 # ---- LLM orchestration (optional at runtime; lazy-imported) ----
 langchain>=0.3
