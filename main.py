@@ -270,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval", type=int, default=300, help="seconds between passes")
     parser.add_argument("--symbols", type=str, default="", help="comma-separated override")
     parser.add_argument("--ignore-session", action="store_true", help="scan outside kill zones")
+    parser.add_argument("--force-run", action="store_true", help="bypass kill-zone gate and scan now")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -298,7 +299,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         while stop["run"]:
-            run_pass(cfg, store, edge, ignore_session=args.ignore_session)
+            run_pass(
+                cfg,
+                store,
+                edge,
+                ignore_session=args.ignore_session or args.force_run,
+            )
             if args.once:
                 break
             log.info("Sleeping %ds until next pass", args.interval)

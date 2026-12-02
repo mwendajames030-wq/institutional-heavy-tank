@@ -45,4 +45,4 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run Heavy Tank (single pass)
-        run: python main.py --once --verbose
+        run: python main.py --once --force-run --verbose
