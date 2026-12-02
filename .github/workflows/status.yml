@@ -1,0 +1,40 @@
+name: Tank Status
+
+on:
+  workflow_dispatch: {}
+
+concurrency:
+  group: heavy-tank-status
+  cancel-in-progress: true
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore tank state
+        uses: actions/cache@v4
+        with:
+          path: |
+            heavy_tank.db
+            adaptive_engine.pkl
+          key: heavy-tank-status-${{ github.run_id }}
+          restore-keys: |
+            heavy-tank-state-
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Print tank state
+        run: python status_report.py
