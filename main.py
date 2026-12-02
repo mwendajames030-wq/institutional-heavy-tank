@@ -499,6 +499,7 @@ def resolve_open_signals(
 #  Pending absorption -> 5-minute confirmation
 # --------------------------------------------------------------------------- #
 PENDING_CONFIRM_MIN = 5.0
+PENDING_MAX_MIN = 30.0
 PENDING_FAKEOUT_R = -0.5
 
 
@@ -521,6 +522,16 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
     elapsed_min = (now - created).total_seconds() / 60.0
     if elapsed_min < PENDING_CONFIRM_MIN:
         return "waiting"
+    if elapsed_min > PENDING_MAX_MIN:
+        store.resolve_pending(
+            int(row["id"]), "DISCARDED",
+            f"stale: {elapsed_min:.1f} min without confirmation",
+        )
+        log.info(
+            "PENDING STALE | %s %s | %.1f min without confirmation",
+            row["symbol"], row["direction"], elapsed_min,
+        )
+        return "discarded"
 
     index = df.index
     index_cmp = (
