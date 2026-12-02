@@ -39,5 +39,8 @@ jobs:
       - name: Verify learning loop (isolated)
         run: python verify_learning.py
 
+      - name: Verify institutional engine (isolated)
+        run: python verify_institutional.py
+
       - name: Print tank state
         run: python status_report.py

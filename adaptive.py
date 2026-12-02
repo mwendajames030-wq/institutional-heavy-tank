@@ -134,6 +134,10 @@ class AdaptiveEngine:
         return max(0.0, min(1.0, conf))
 
     # ---- learning ------------------------------------------------------ #
+    def save(self) -> None:
+        """Public persistence hook used after batch resolutions."""
+        self._save()
+
     def update(self, features: dict, r_multiple: float, symbol: str | None = None) -> bool:
         """Feed a resolved outcome back in. Returns True if drift was detected."""
         # River's VectorDict only accepts real numbers. Drop anything that is

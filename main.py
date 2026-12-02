@@ -5,7 +5,7 @@ The execution loop for the Institutional Heavy Tank.
 
 Pipeline per bar (one pass = one "tick" of the tank):
 
-    Kill Zone?  ->  Fetch OHLCV  ->  SMC Scan  ->  Order Flow  ->  AI Veto
+    Kill Zone?  ->  Fetch OHLCV  ->  Absorption/VWAP Scan  ->  Order Flow  ->  AI Veto
                 ->  Risk Plan   ->  Validate   ->  Telegram Signal  ->  SQLite log
 
 Everything is side-effect-guarded:
@@ -259,13 +259,20 @@ class Store:
 # --------------------------------------------------------------------------- #
 #  Outcome resolution -> adaptive learning
 # --------------------------------------------------------------------------- #
-def resolve_open_signals(store: Store, engine: AdaptiveEngine, symbol: str, df) -> int:
+def resolve_open_signals(
+    store: Store,
+    engine: AdaptiveEngine,
+    symbol: str,
+    df,
+    timeframe: str = "15m",
+) -> int:
     """
-    Grade every OPEN signal for `symbol` against the bars printed since entry.
+    Grade every OPEN signal against the bars printed since entry.
 
-    WIN  = TP1 touched before the stop (r_multiple = TP1 distance in R).
-    LOSS = stop touched first (r_multiple = -1). If a bar spans both, the loss
-    is taken conservatively so the model never learns from optimistic fills.
+    The first barrier touched wins. A stop touch is -1R. A take-profit touch is
+    the exact R multiple of that TP level. If the live frame does not reach back
+    to the signal timestamp, fresh 15m history is fetched first so old signals
+    cannot sit unresolved forever.
 
     Each resolution is written to `trade_outcomes` and fed straight into the
     adaptive engine, which persists its state after every update.
@@ -277,12 +284,15 @@ def resolve_open_signals(store: Store, engine: AdaptiveEngine, symbol: str, df) 
         "SELECT * FROM signals WHERE symbol=? AND status='OPEN' ORDER BY id",
         (symbol,),
     ).fetchall()
+    if not rows:
+        return 0
 
     index = df.index
+    fetched = df
     if getattr(index, "tz", None) is not None:
         index_cmp = index.tz_convert("UTC").tz_localize(None)
     else:
-        index_cmp = index
+        index_cmp = pd.to_datetime(index, utc=True).tz_localize(None)
 
     resolved = 0
     for row in rows:
@@ -293,7 +303,26 @@ def resolve_open_signals(store: Store, engine: AdaptiveEngine, symbol: str, df) 
         except (TypeError, ValueError):
             continue
 
-        bars = df[index_cmp > sig_ts]
+        # Ensure history actually covers the signal timestamp. A frame that
+        # starts within a day of the signal is already the right window.
+        if len(index_cmp) == 0 or sig_ts < index_cmp[0] - pd.Timedelta(days=1):
+            try:
+                from data_feed import get_ohlcv
+
+                fetched = get_ohlcv(symbol, timeframe, 500)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("%s: history fetch for resolver failed - %s", symbol, exc)
+                continue
+            if fetched is None or fetched.empty:
+                continue
+            idx = fetched.index
+            index_cmp = (
+                idx.tz_convert("UTC").tz_localize(None)
+                if getattr(idx, "tz", None) is not None
+                else pd.to_datetime(idx, utc=True).tz_localize(None)
+            )
+
+        bars = fetched[index_cmp > sig_ts]
         if bars.empty:
             continue
 
@@ -301,40 +330,41 @@ def resolve_open_signals(store: Store, engine: AdaptiveEngine, symbol: str, df) 
         sl = float(row["stop_loss"])
         direction = row["direction"].lower()
         is_long = direction == "long"
+        stop_dist = abs(entry - sl)
+        if stop_dist <= 0:
+            continue
 
-        tp1 = row["tp1"]
-        if tp1 is None:
-            try:
-                tp1 = float(json.loads(row["take_profits"] or "[]")[0])
-            except (TypeError, ValueError, IndexError):
-                continue
-        tp1 = float(tp1)
+        try:
+            tp_prices = [float(x) for x in json.loads(row["take_profits"] or "[]")]
+        except (TypeError, ValueError):
+            continue
+        if not tp_prices:
+            continue
+        tp_rrs = [abs(tp - entry) / stop_dist for tp in tp_prices]
 
         outcome: str | None = None
+        r_multiple = 0.0
+        tp_hit = 0
         for bar in bars.itertuples():
             high = float(bar.high)
             low = float(bar.low)
             if is_long:
-                hit_sl = low <= sl
-                hit_tp = high >= tp1
+                if low <= sl:
+                    outcome, r_multiple = "loss", -1.0
+                    break
+                hits = [i for i, tp in enumerate(tp_prices) if high >= tp]
             else:
-                hit_sl = high >= sl
-                hit_tp = low <= tp1
-            if hit_sl:
-                outcome = "loss"
-                break
-            if hit_tp:
-                outcome = "win"
+                if high >= sl:
+                    outcome, r_multiple = "loss", -1.0
+                    break
+                hits = [i for i, tp in enumerate(tp_prices) if low <= tp]
+            if hits:
+                tp_hit = hits[0] + 1
+                outcome, r_multiple = "win", tp_rrs[hits[0]]
                 break
 
         if outcome is None:
             continue
-
-        if outcome == "win":
-            distance = abs(entry - sl)
-            r_multiple = abs(tp1 - entry) / distance if distance else 1.0
-        else:
-            r_multiple = -1.0
 
         try:
             features = json.loads(row["features"] or "{}")
@@ -344,7 +374,7 @@ def resolve_open_signals(store: Store, engine: AdaptiveEngine, symbol: str, df) 
         drifted = False
         try:
             drifted = engine.update(features, r_multiple, symbol=symbol)
-        except Exception as exc:  # noqa: BLE001 - never let one bad row kill the scan
+        except Exception as exc:  # noqa: BLE001
             log.exception("%s: adaptive update failed - %s", symbol, exc)
             store.log_event("error", f"{symbol}: adaptive update failed: {exc}")
 
@@ -355,7 +385,10 @@ def resolve_open_signals(store: Store, engine: AdaptiveEngine, symbol: str, df) 
             r_multiple=r_multiple,
             features=features,
             signal_id=int(row["id"]),
-            notes=f"auto-resolved from {len(bars)} bars after signal",
+            notes=(
+                f"auto-resolved from {len(bars)} bars after signal; "
+                f"{'TP' + str(tp_hit) if tp_hit else 'STOP'}"
+            ),
         )
         resolved += 1
 
@@ -367,6 +400,12 @@ def resolve_open_signals(store: Store, engine: AdaptiveEngine, symbol: str, df) 
             {k: round(float(v), 4) for k, v in engine.hedge.weights.items()},
             " | DRIFT" if drifted else "",
         )
+
+    if resolved:
+        try:
+            engine.save()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("engine state save failed - %s", exc)
 
     return resolved
 
@@ -425,24 +464,17 @@ def in_macro_window(now: datetime | None = None) -> bool:
     return now.minute >= MACRO_WINDOW_START_MIN or now.minute <= MACRO_WINDOW_END_MIN
 
 
-def _macro_insight(macro: dict[str, float], verdict) -> str:
-    """Prefer the LLM's reasoning line; otherwise a compact macro read."""
-    raw = (getattr(verdict, "llm_comment", None) or "").strip()
-    if raw:
-        rows = [r.strip() for r in raw.splitlines() if r.strip()]
-        reason = next(
-            (r for r in rows if r.upper() not in ("APPROVE", "VETO")), ""
-        )
-        if reason:
-            return reason
-
+def _institutional_insight(setup, plan, macro: dict[str, float], verdict) -> str:
+    """Narrative insight anchored to absorption price, VWAP and the VP target."""
+    side = "selling" if setup.direction == "short" else "buying"
+    bias = "bearish" if setup.direction == "short" else "bullish"
     dxy = float(macro.get("DXY_pct", 0.0))
-    yields = float(macro.get("US10Y_pct", 0.0))
-    dxy_state = "firm" if dxy > 0.05 else "soft" if dxy < -0.05 else "flat"
-    yield_state = "rising" if yields > 0.05 else "cooling" if yields < -0.05 else "flat"
+    yld = float(macro.get("US10Y_pct", 0.0))
     return (
-        f"DXY {dxy:+.2f}% ({dxy_state}) | US10Y {yields:+.2f}% ({yield_state}) - "
-        "macro filter cleared for this setup."
+        f"Aggressive {side} absorbed at {setup.absorption.extreme:.5f}. "
+        f"VWAP at {setup.vwap:.5f} confirms {bias} bias. "
+        f"Target is Daily {plan.target_label} at {plan.target_price:.5f} "
+        f"({plan.runway_rr:.1f}R). DXY {dxy:+.2f}% | US10Y {yld:+.2f}%."
     )
 
 
@@ -485,7 +517,7 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 log.exception("%s: outcome resolution failed - %s", symbol, exc)
                 store.log_event("error", f"{symbol}: outcome resolution failed: {exc}")
 
-            setup = scan_symbol(symbol, df, engine=engine)
+            setup = scan_symbol(symbol, df, engine=engine, macro=macro)
             if setup is None:
                 log.info("%s: no confluence setup", symbol)
                 continue
@@ -497,7 +529,10 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 store.log_event("info", f"{symbol} veto: {verdict.reasons}")
                 continue
 
-            plan = build_trade_plan(setup, df, cfg.risk, cfg.account_balance)
+            daily_df = get_ohlcv(symbol, "1d", 180)
+            plan = build_trade_plan(
+                setup, df, cfg.risk, cfg.account_balance, daily_df=daily_df
+            )
             if plan is None or not validate_plan(plan, cfg.risk):
                 log.info("%s: rejected at risk stage", symbol)
                 continue
@@ -527,7 +562,7 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 risk_pct=plan.risk_pct,
                 score=setup.score,
                 timeframe=cfg.timeframe,
-                macro_insight=_macro_insight(macro, verdict),
+                macro_insight=_institutional_insight(setup, plan, macro, verdict),
                 pattern=setup.pattern,
                 session_label=session,
             )
@@ -602,7 +637,7 @@ def send_test_signal(cfg: Settings, store: Store) -> bool:
         score=90,
         timeframe=cfg.timeframe,
         macro_insight=insight,
-        hook="\U0001F4B0 MASSIVE ASYMMETRIC SETUP",
+        hook="\U0001F525 INSTITUTIONAL ABSORPTION DETECTED. MASSIVE ASYMMETRIC SETUP.",
         session_label=active_session(symbol) or "JTECH 24/5 Desk",
     )
     store.log_event("info", f"Test signal broadcast: {ok}")

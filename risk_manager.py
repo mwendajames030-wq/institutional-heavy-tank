@@ -1,12 +1,12 @@
 """
 risk_manager.py
 ===============
-Deterministic position sizing and trade construction.
+Institutional risk armor.
 
-Given a `scanner.Setup` and the current ATR, this module produces a complete
-`TradePlan`: ATR-based stop beyond the sweep wick, runway to the next liquidity
-pool, and a multi-tier take-profit ladder (1:2 / 1:5 / 1:10 / 1:20) with partial
-sizes. No order is ever larger than `max_risk_per_trade` of equity.
+Stops sit beyond the absorption candle extreme plus an ATR buffer. Take profits
+are not a fantasy ladder any more: they are capped by the daily volume-profile
+value area. If the next VAH (long) or VAL (short) is not at least 1:5 away in R
+terms, the trade is aborted before it can be published.
 
 Contract sizes are broker conventions, not opinions:
     * FX majors      : 100,000 base units  => $10 per pip per standard lot.
@@ -17,27 +17,23 @@ Contract sizes are broker conventions, not opinions:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import pandas as pd
 
 from config import RiskConfig, settings
-from scanner import Setup, atr, find_swings
+from scanner import Setup, atr, volume_profile
 
 log = logging.getLogger("heavy_tank.risk")
 
-# Hard marketing/execution locks: TP3 must be at least 1:10 and TP4 at least
-# 1:15 (1:20 on the default ladder). The ladder is fixed, so every published
-# signal advertises the same heavy-hitter structure.
-TP3_MIN_RR = 10.0
-TP4_MIN_RR = 15.0
+MIN_TARGET_RR = 5.0
 
 
 @dataclass
 class TakeProfit:
     rr: float
     price: float
-    weight: float          # fraction of the position closed here
+    weight: float
 
 
 @dataclass
@@ -46,12 +42,17 @@ class TradePlan:
     direction: str
     entry: float
     stop_loss: float
-    stop_distance: float          # in price units
+    stop_distance: float
     take_profits: list[TakeProfit]
     lots: float
     risk_amount: float
     risk_pct: float
-    runway_rr: float              # nearest liquidity pool in R multiples
+    runway_rr: float
+    target_price: float = 0.0
+    target_label: str = ""
+    poc: float = 0.0
+    vah: float = 0.0
+    val: float = 0.0
     comment: str = ""
 
     @property
@@ -60,7 +61,6 @@ class TradePlan:
 
 
 def _base(symbol: str) -> str:
-    """Normalise broker/yfinance tickers: EURUSD=X -> EURUSD, GC=F -> GC, BTC-USD -> BTC."""
     s = symbol.upper()
     for suffix in ("=X", "=F", "-USD"):
         if s.endswith(suffix):
@@ -78,15 +78,13 @@ def _contract_size(symbol: str) -> float:
         return 1.0
     if s in {"US500", "US30", "NAS100", "GER40", "UK100"}:
         return 1.0
-    return 100_000.0  # standard FX lot
+    return 100_000.0
 
 
 def _value_per_price_unit(symbol: str, price: float) -> float:
-    """USD P&L for a 1.0 price-unit move on one lot."""
     s = _base(symbol)
     contract = _contract_size(symbol)
     if s.endswith("JPY") and not s.startswith("X"):
-        # Quote is JPY; convert back to USD using the current rate.
         return contract / max(price, 1e-9)
     return contract
 
@@ -100,17 +98,26 @@ def _pip(symbol: str) -> float:
     return 0.0001
 
 
+def _daily_frame(symbol: str) -> pd.DataFrame:
+    from data_feed import get_ohlcv
+
+    return get_ohlcv(symbol, "1d", 180)
+
+
 def build_trade_plan(
     setup: Setup,
     df: pd.DataFrame,
     cfg: RiskConfig | None = None,
     balance: float | None = None,
+    daily_df: pd.DataFrame | None = None,
 ) -> TradePlan | None:
     """
-    Translate a confluence Setup into an executable, risk-bounded plan.
+    Build an institutional plan:
 
-    Returns None if the geometry is invalid (SL on the wrong side, R:R too small,
-    or sizing rounds to zero lots).
+        stop   = absorption extreme +/- ATR buffer
+        target = daily VAH (long) or VAL (short)
+        TPs    = 2R / 3R / 4R / 5R, each capped at the target
+        abort  = target closer than 5R
     """
     cfg = cfg or settings.risk
     balance = balance or settings.account_balance
@@ -121,72 +128,60 @@ def build_trade_plan(
 
     long = setup.direction == "long"
     buffer = cfg.atr_sl_buffer * atr_val
-
-    # Stop sits *beyond* the sweep wick, so a routine re-test of the pool does
-    # not stop us out. This is the whole point of trading the sweep.
     if long:
-        stop = min(setup.sweep.extreme, setup.entry) - buffer
+        stop = setup.absorption.extreme - buffer
         stop_distance = setup.entry - stop
     else:
-        stop = max(setup.sweep.extreme, setup.entry) + buffer
+        stop = setup.absorption.extreme + buffer
         stop_distance = stop - setup.entry
-
     if stop_distance <= 0:
         return None
 
-    # Multi-tier ladder.
+    daily = daily_df if daily_df is not None else _daily_frame(setup.symbol)
+    vp = volume_profile(daily) if daily is not None and not daily.empty else None
+    if vp is None:
+        log.info("%s: no daily volume profile - aborting", setup.symbol)
+        return None
+
+    target = vp.vah if long else vp.val
+    target_label = "VAH" if long else "VAL"
+    target_rr = (target - setup.entry) / stop_distance if long \
+        else (setup.entry - target) / stop_distance
+    if target_rr < MIN_TARGET_RR:
+        log.info(
+            "%s: daily %s only %.2fR away (minimum %.0fR) - aborting",
+            setup.symbol, target_label, target_rr, MIN_TARGET_RR,
+        )
+        return None
+
+    floor = float(cfg.min_target_rr)
+    if target_rr < floor:
+        log.info("%s: target %.2fR below %.1fR - aborting", setup.symbol, target_rr, floor)
+        return None
+
     tps: list[TakeProfit] = []
     for rr, weight in zip(cfg.tp_ratios, cfg.tp_weights):
-        price = setup.entry + rr * stop_distance if long else setup.entry - rr * stop_distance
-        tps.append(TakeProfit(rr=rr, price=price, weight=weight))
+        raw = setup.entry + rr * stop_distance if long else setup.entry - rr * stop_distance
+        price = min(raw, target) if long else max(raw, target)
+        capped_rr = abs(price - setup.entry) / stop_distance
+        tps.append(TakeProfit(rr=round(capped_rr, 2), price=price, weight=weight))
 
-    if len(tps) < 4 or tps[2].rr < TP3_MIN_RR or tps[3].rr < TP4_MIN_RR:
-        log.info(
-            "%s: TP ladder does not lock 1:%.0f / 1:%.0f - aborting",
-            setup.symbol, TP3_MIN_RR, TP4_MIN_RR,
-        )
+    if len(tps) < 4 or tps[-1].rr < MIN_TARGET_RR - 1e-6:
+        log.info("%s: TP ladder does not reach 1:%.0f - aborting", setup.symbol, MIN_TARGET_RR)
         return None
 
-    # Structural room: distance to the *major* opposing liquidity pool in R
-    # multiples. TP3 is locked at 1:10, so the market must actually contain a
-    # pool at least 10R away or the trade is aborted.
-    swings = find_swings(df, settings.scanner.swing_lookback)
-    if long:
-        pools = [s.price for s in swings if s.kind == "high" and s.price > setup.entry]
-        fallback = float(df["high"].iloc[-50:].max())
-    else:
-        pools = [s.price for s in swings if s.kind == "low" and s.price < setup.entry]
-        fallback = float(df["low"].iloc[-50:].min())
-
-    distances = [abs(p - setup.entry) / stop_distance for p in pools]
-    distances.append(abs(fallback - setup.entry) / stop_distance)
-    runway_rr = max(distances) if distances else 0.0
-
-    if runway_rr < TP3_MIN_RR:
-        log.info(
-            "%s: structural room %.2fR below TP3 lock %.0fR - aborting",
-            setup.symbol, runway_rr, TP3_MIN_RR,
-        )
-        return None
-    if runway_rr < cfg.min_rr:
-        log.info("%s: runway %.2fR below minimum %.2fR - rejecting", setup.symbol, runway_rr, cfg.min_rr)
-        return None
-
-    # Position sizing.
     risk_amount = balance * cfg.max_risk_per_trade
     value_per_unit = _value_per_price_unit(setup.symbol, setup.entry)
     raw_lots = risk_amount / (stop_distance * value_per_unit) if stop_distance else 0.0
-    # FX/stocks trade in 0.01 steps; metals/indices in 0.01 too at most brokers.
     lots = max(round(raw_lots, 2), 0.0)
-
     if lots <= 0:
         log.info("%s: sized to %.4f lots - below broker minimum, skipping", setup.symbol, raw_lots)
         return None
 
     risk_pct = (lots * stop_distance * value_per_unit) / balance * 100.0
-
     comment = (
-        f"pip_size={_pip(setup.symbol):g}; "
+        f"pip_size={_pip(setup.symbol):g}; daily POC={vp.poc:.5f} "
+        f"VAH={vp.vah:.5f} VAL={vp.val:.5f}; "
         f"risk ${risk_amount:,.2f} ({cfg.max_risk_per_trade * 100:.2f}% cap)"
     )
 
@@ -200,13 +195,17 @@ def build_trade_plan(
         lots=lots,
         risk_amount=risk_amount,
         risk_pct=risk_pct,
-        runway_rr=runway_rr,
+        runway_rr=target_rr,
+        target_price=target,
+        target_label=target_label,
+        poc=vp.poc,
+        vah=vp.vah,
+        val=vp.val,
         comment=comment,
     )
 
 
 def validate_plan(plan: TradePlan, cfg: RiskConfig | None = None) -> bool:
-    """Final gate before a signal is emitted."""
     cfg = cfg or settings.risk
     if plan.risk_pct > cfg.max_risk_per_trade * 100 * 1.01:
         log.warning("%s rejected: risk %.2f%% exceeds cap", plan.symbol, plan.risk_pct)
@@ -217,8 +216,8 @@ def validate_plan(plan: TradePlan, cfg: RiskConfig | None = None) -> bool:
     if len(plan.take_profits) < 4:
         log.warning("%s rejected: incomplete TP ladder", plan.symbol)
         return False
-    if plan.take_profits[2].rr < TP3_MIN_RR or plan.take_profits[3].rr < TP4_MIN_RR:
-        log.warning("%s rejected: TP3/TP4 below 1:10 / 1:15 lock", plan.symbol)
+    if plan.runway_rr < MIN_TARGET_RR:
+        log.warning("%s rejected: VP target %.2fR below 1:%.0f", plan.symbol, plan.runway_rr, MIN_TARGET_RR)
         return False
     if plan.lots <= 0:
         return False

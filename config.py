@@ -87,7 +87,8 @@ class RiskConfig:
     atr_period: int = 14
     atr_sl_buffer: float = 0.25            # SL placed 0.25*ATR beyond the sweep wick
     min_rr: float = 2.0                    # reject setups below 1:2
-    tp_ratios: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0)  # multi-tier ladder
+    min_target_rr: float = 5.0             # daily VAH/VAL must be >= 1:5 away
+    tp_ratios: tuple[float, ...] = (2.0, 3.0, 4.0, 5.0)  # capped at VP target
     tp_weights: tuple[float, ...] = (0.40, 0.30, 0.20, 0.10)  # partials per tier
 
 
@@ -99,8 +100,10 @@ class ScannerConfig:
     ob_displacement_atr: float = 1.2       # displacement leg for an order block
     sweep_lookback: int = 20               # bars to search for the swept level
     vp_bins: int = 50                      # volume-profile resolution
-    min_confluence: int = 2                # relaxed for initial pipeline test
+    min_confluence: int = 3                # sweep + absorption + VWAP
     min_confidence: float = 0.55           # abort below this adaptive confidence
+    absorption_z: float = 1.5              # volume Z-score trigger
+    absorption_range_ratio: float = 0.5    # range must be < 0.5x average
 
 
 @dataclass(frozen=True)

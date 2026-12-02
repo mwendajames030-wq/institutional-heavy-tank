@@ -1,0 +1,121 @@
+"""Isolated verification of the institutional scanner, VP target gate and exact-R resolver."""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from adaptive import AdaptiveEngine
+from main import Store, resolve_open_signals
+from risk_manager import MIN_TARGET_RR, build_trade_plan, validate_plan
+from scanner import detect_absorption, macro_diverges, scan_symbol
+
+
+def _frame(n: int = 120) -> pd.DataFrame:
+    idx = pd.date_range(
+        end=pd.Timestamp.now(tz="UTC").floor("15min"), periods=n, freq="15min", tz="UTC"
+    )
+    op = np.full(n, 1.0)
+    high = np.full(n, 1.0015)
+    low = np.full(n, 0.9985)
+    close = np.full(n, 1.0)
+    vol = np.full(n, 100.0)
+    low[90] = 0.9940
+    close[90] = 0.9990
+    low[100] = 0.9935
+    close[100] = 1.0005
+    high[100] = 1.0012
+    vol[100] = 150.0
+    op[119] = 1.0002
+    high[119] = 1.0009
+    low[119] = 1.0000
+    close[119] = 1.0008
+    vol[119] = 320.0
+    return pd.DataFrame(
+        {"open": op, "high": high, "low": low, "close": close, "volume": vol}, index=idx
+    )
+
+
+def _daily() -> pd.DataFrame:
+    idx = pd.date_range(
+        end=pd.Timestamp.now(tz="UTC").floor("1D"), periods=30, freq="1D", tz="UTC"
+    )
+    close = np.linspace(1.02, 1.00, 30)
+    return pd.DataFrame(
+        {
+            "open": close - 0.001,
+            "high": close + 0.01,
+            "low": close - 0.01,
+            "close": close,
+            "volume": np.full(30, 500.0),
+        },
+        index=idx,
+    )
+
+
+def main() -> int:
+    df = _frame()
+    ab = detect_absorption(df)
+    assert ab is not None and ab.direction == "bullish"
+
+    setup = scan_symbol("EURUSD=X", df, macro={"DXY_pct": -0.3, "US10Y_pct": -0.2})
+    assert setup is not None, "sweep + absorption + VWAP should produce a setup"
+    assert setup.vwap < setup.entry
+
+    blocked, _ = macro_diverges("EURUSD=X", "long", {"DXY_pct": 0.4})
+    assert blocked, "rising DXY must veto a long EURUSD"
+
+    plan = build_trade_plan(setup, df, daily_df=_daily())
+    assert plan is not None and validate_plan(plan)
+    assert plan.runway_rr >= MIN_TARGET_RR
+    assert plan.take_profits[-1].price <= plan.vah + 1e-9
+
+    # Target too close -> abort.
+    thin = _daily().copy()
+    thin["close"] = 1.0008
+    thin["open"] = 1.0007
+    thin["high"] = 1.0010
+    thin["low"] = 1.0006
+    assert build_trade_plan(setup, df, daily_df=thin) is None, "thin VP target must abort"
+
+    # Exact-R resolver: the touched level must record its own R, not a flat +1.
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(str(Path(tmp) / "t.db"))
+        engine = AdaptiveEngine(path=Path(tmp) / "adaptive_engine.pkl")
+        idx = pd.date_range(
+            end=pd.Timestamp.now(tz="UTC").floor("15min"), periods=6, freq="15min", tz="UTC"
+        )
+        bars = pd.DataFrame(
+            {"open": 1.0, "high": 1.001, "low": 0.999, "close": 1.0, "volume": 100.0},
+            index=idx,
+        )
+        bars.loc[idx[2], "high"] = 1.052
+        sig_id = store.log_signal(
+            symbol="EURUSD=X", direction="long", timeframe="15m", entry=1.0,
+            stop_loss=0.99, take_profits=[1.05, 1.10, 1.15, 1.20], lots=0.1,
+            risk_pct=0.5, score=80, confidence=0.8, reasoning="verify",
+            setup_type="Institutional Absorption", dry_run=True, features={"score": 0.8},
+        )
+        start = (idx[0] - pd.Timedelta(minutes=1)).isoformat()
+        store.conn.execute("UPDATE signals SET ts_utc=? WHERE id=?", (start, sig_id))
+        store.conn.commit()
+        assert resolve_open_signals(store, engine, "EURUSD=X", bars, "15m") == 1
+        row = store.get_signal(sig_id)
+        assert row["outcome"] == "win", dict(row)
+        outcome = store.all_outcomes()[-1]
+        assert abs(float(outcome["r_multiple"]) - 5.0) < 1e-6, dict(outcome)
+        assert engine.updates == 1
+
+    print("VERIFY_INSTITUTIONAL_OK")
+    print(
+        f"absorption_z={ab.volume_z:.2f} range_ratio={ab.range_ratio:.2f} "
+        f"target={plan.target_label} {plan.runway_rr:.2f}R"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

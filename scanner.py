@@ -1,24 +1,21 @@
 """
 scanner.py
 ==========
-Smart-Money-Concepts (SMC) detection + volume profile + a confluence engine.
+Institutional order-flow detection.
 
-This is pure detection / structure analysis. It produces *candidate setups*, not
-orders. Execution, sizing and the AI veto live downstream so each concern stays
-testable in isolation.
+The retail-SMC trigger is gone. A setup now needs all three of:
 
-Concepts implemented (all point-in-time, wick-vs-close aware to avoid the classic
-"swing looked back into the future" bug):
+    1. LIQUIDITY SWEEP  - a wick through a prior swing that closes back inside.
+    2. ABSORPTION       - volume Z-score >= 1.5 while the candle range is under
+                          0.5x its rolling average. Aggressive flow is being
+                          absorbed by passive institutional limit orders.
+    3. VWAP ALIGNMENT   - longs only above session VWAP, shorts only below it.
 
-    * Fractal swing highs / lows.
-    * Break of Structure (BOS) and Change of Character / Market Structure Shift
-      (CHoCH/MSS) confirmed on *close*, so a stop-run wick is never mistaken for
-      a real break.
-    * Fair Value Gaps (3-candle imbalance) with ATR-scaled significance.
-    * Order blocks (last opposite candle before a displacement leg).
-    * Liquidity sweeps (wick through a pool, close back inside).
-    * Volume Profile: POC / VAH / VAL and premium-discount positioning.
-    * A confluence engine: Sweep + MSS + value-area extreme => a Setup.
+A DXY / US10Y divergence filter (options-flow proxy) sits on top. If the dollar
+or yields are fighting the setup, the candidate is discarded before risk.
+
+Everything is point-in-time. Swings are fractal and confirmed only after the
+right-hand bars print, so no detection looks into the future.
 """
 
 from __future__ import annotations
@@ -59,7 +56,7 @@ class StructureBreak:
     index: int
     direction: str   # "bullish" | "bearish"
     level: float
-    is_choch: bool   # True = change of character (MSS), False = continuation BOS
+    is_choch: bool
 
 
 @dataclass
@@ -67,7 +64,18 @@ class Sweep:
     index: int
     direction: str   # "bullish" = sell-side swept, "bearish" = buy-side swept
     level: float
-    extreme: float   # the wick extreme that ran the pool
+    extreme: float
+
+
+@dataclass
+class Absorption:
+    index: int
+    direction: str   # "bullish" | "bearish"
+    price: float     # close of the absorbing bar
+    extreme: float   # low (bullish) / high (bearish) of the absorbing bar
+    volume_z: float
+    range_ratio: float
+    proxy: bool = False   # True when feed volume is missing and a proxy is used
 
 
 @dataclass
@@ -79,32 +87,33 @@ class VolumeProfile:
 
     @property
     def position(self) -> str:
-        """Where current price sits relative to the value area."""
         if self.price > self.vah:
-            return "premium"      # above value: expensive
+            return "premium"
         if self.price < self.val:
-            return "discount"     # below value: cheap
+            return "discount"
         return "value"
 
 
 @dataclass
 class Setup:
     symbol: str
-    direction: str            # "long" | "short"
-    bias: str                 # "bullish" | "bearish"
+    direction: str
+    bias: str
     entry: float
     sweep: Sweep
+    absorption: Absorption
     structure: StructureBreak
     vp: VolumeProfile
+    vwap: float
     zones: list[Zone] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-    pattern: str = "Standard Sweep"   # or "JUDAS SWING"
-    confidence: float = 0.0   # filled by the adaptive engine
+    pattern: str = "Institutional Absorption"
+    confidence: float = 0.0
 
     @property
     def confluence_count(self) -> int:
-        """How many independent confluence factors agree (sweep + MSS = 2)."""
-        count = 2  # a Setup always carries a sweep and a structure shift
+        """Sweep + absorption + VWAP are the mandatory core (3)."""
+        count = 3
         count += 1 if any(z.kind == "fvg" for z in self.zones) else 0
         count += 1 if any(z.kind == "ob" for z in self.zones) else 0
         count += 1 if self.vp.position in ("discount", "premium") else 0
@@ -112,31 +121,30 @@ class Setup:
 
     @property
     def prior_confidence(self) -> float:
-        """Deterministic prior from the confluence count before ML adjustment."""
-        return max(0.0, min(1.0, 0.45 + 0.15 * self.confluence_count))
+        return max(0.0, min(1.0, 0.45 + 0.12 * self.confluence_count))
 
     @property
     def score(self) -> int:
-        """0-100 confluence score, explainable via `notes`."""
-        s = 40                                  # base: sweep + MSS already agree
-        s += 20 if self.vp.position in ("discount", "premium") else 5
-        s += 10 if any(z.kind == "fvg" for z in self.zones) else 0
-        s += 10 if any(z.kind == "ob" for z in self.zones) else 0
-        s += 10 if self.structure.is_choch else 0
+        s = 50
+        s += min(15, int(self.absorption.volume_z * 5))
+        s += 8 if self.absorption.range_ratio < 0.35 else 4
+        s += 10 if self.vp.position in ("discount", "premium") else 0
+        s += 8 if any(z.kind == "fvg" for z in self.zones) else 0
+        s += 9 if any(z.kind == "ob" for z in self.zones) else 0
         return min(s, 100)
 
 
-def setup_features(
-    setup: Setup,
-    flow=None,
-    macro: dict[str, float] | None = None,
-) -> dict:
-    """Feature dict shared by the scanner gate and `update_outcome.py` training."""
+def setup_features(setup: Setup, flow=None, macro: dict[str, float] | None = None) -> dict:
+    """Numeric-only feature vector shared by the gate and the learning loop."""
     macro = macro or {}
+    vwap_dist = (setup.entry - setup.vwap) / setup.entry if setup.entry else 0.0
     return {
         "score": setup.score / 100.0,
         "confluence": float(setup.confluence_count),
-        "is_choch": float(setup.structure.is_choch),
+        "absorption_z": float(setup.absorption.volume_z),
+        "range_ratio": float(setup.absorption.range_ratio),
+        "vwap_dist": float(vwap_dist),
+        "vwap_aligned": 1.0,
         "vp_extreme": 1.0 if setup.vp.position in ("discount", "premium") else 0.0,
         "n_zones": float(len(setup.zones)),
         "has_fvg": float(any(z.kind == "fvg" for z in setup.zones)),
@@ -153,26 +161,51 @@ def setup_features(
 #  Primitive indicators
 # --------------------------------------------------------------------------- #
 def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    """Average True Range (Wilder-style via rolling mean of true range)."""
     high, low, close = df["high"], df["low"], df["close"]
     prev_close = close.shift(1)
     tr = pd.concat(
-        [(high - low), (high - prev_close).abs(), (low - prev_close).abs()],
-        axis=1,
+        [(high - low), (high - prev_close).abs(), (low - prev_close).abs()], axis=1
     ).max(axis=1)
     return tr.rolling(period, min_periods=1).mean()
 
 
+def _effective_volume(df: pd.DataFrame) -> tuple[pd.Series, bool]:
+    """Real volume when the feed supplies it; otherwise a compression proxy."""
+    vol = df["volume"].astype(float)
+    if (vol > 0).mean() >= 0.30:
+        return vol, False
+    rng = (df["high"] - df["low"]).astype(float)
+    proxy = 1.0 / rng.replace(0.0, np.nan)
+    proxy = proxy.fillna(proxy.median()).fillna(1.0)
+    return proxy, True
+
+
+def session_vwap(df: pd.DataFrame) -> pd.Series:
+    """Session-anchored VWAP (UTC day reset)."""
+    typical = (df["high"] + df["low"] + df["close"]) / 3.0
+    vol, _ = _effective_volume(df)
+    idx = _utc_naive_index(df)
+    day = pd.Series(idx.date, index=df.index)
+    pv = (typical * vol).groupby(day).cumsum()
+    vv = vol.groupby(day).cumsum().replace(0.0, np.nan)
+    return (pv / vv).ffill().fillna(typical)
+
+
+def _utc_naive_index(df: pd.DataFrame) -> pd.DatetimeIndex:
+    idx = df.index
+    if isinstance(idx, pd.DatetimeIndex):
+        return idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
+    return pd.to_datetime(idx, utc=True).tz_convert(None)
+
+
 # --------------------------------------------------------------------------- #
-#  Swings
+#  Swings / structure / liquidity (kept from the SMC layer)
 # --------------------------------------------------------------------------- #
 def find_swings(df: pd.DataFrame, lookback: int = 5) -> list[Swing]:
-    """Fractal swings: an extreme of `lookback` bars on each side."""
     highs = df["high"].to_numpy()
     lows = df["low"].to_numpy()
     n = len(df)
     swings: list[Swing] = []
-
     for i in range(lookback, n - lookback):
         window_h = highs[i - lookback : i + lookback + 1]
         window_l = lows[i - lookback : i + lookback + 1]
@@ -183,17 +216,9 @@ def find_swings(df: pd.DataFrame, lookback: int = 5) -> list[Swing]:
     return swings
 
 
-# --------------------------------------------------------------------------- #
-#  Market structure: BOS / CHoCH
-# --------------------------------------------------------------------------- #
 def detect_structure(df: pd.DataFrame, swings: list[Swing]) -> list[StructureBreak]:
-    """
-    Walk forward, track the most recent confirmed swing high/low and the prevailing
-    trend. A *close* beyond the protected swing flips or continues the trend.
-    """
     if not swings:
         return []
-
     closes = df["close"].to_numpy()
     breaks: list[StructureBreak] = []
     trend = "neutral"
@@ -203,7 +228,6 @@ def detect_structure(df: pd.DataFrame, swings: list[Swing]) -> list[StructureBre
     pending = next(swing_iter, None)
 
     for i in range(len(df)):
-        # Register any swings confirmed at or before bar i.
         while pending is not None and pending.index <= i:
             if pending.kind == "high":
                 last_high = pending
@@ -212,71 +236,48 @@ def detect_structure(df: pd.DataFrame, swings: list[Swing]) -> list[StructureBre
             pending = next(swing_iter, None)
 
         if last_high is not None and closes[i] > last_high.price:
-            is_choch = trend in ("bearish",)
-            breaks.append(StructureBreak(i, "bullish", last_high.price, is_choch))
+            breaks.append(StructureBreak(i, "bullish", last_high.price, trend == "bearish"))
             trend = "bullish"
-            last_high = None  # consume the level; wait for the next swing
-
+            last_high = None
         if last_low is not None and closes[i] < last_low.price:
-            is_choch = trend in ("bullish",)
-            breaks.append(StructureBreak(i, "bearish", last_low.price, is_choch))
+            breaks.append(StructureBreak(i, "bearish", last_low.price, trend == "bullish"))
             trend = "bearish"
             last_low = None
-
     return breaks
 
 
-# --------------------------------------------------------------------------- #
-#  Fair Value Gaps / Order Blocks
-# --------------------------------------------------------------------------- #
 def detect_fvgs(df: pd.DataFrame, atr_series: pd.Series) -> list[Zone]:
-    """3-candle imbalances larger than `fvg_min_atr` * ATR."""
     highs = df["high"].to_numpy()
     lows = df["low"].to_numpy()
     zones: list[Zone] = []
     min_gap = atr_series.to_numpy() * settings.scanner.fvg_min_atr
-
     for i in range(2, len(df)):
-        # Bullish FVG: gap between candle i-2 high and candle i low.
         if lows[i] > highs[i - 2] and (lows[i] - highs[i - 2]) >= min_gap[i]:
             zones.append(Zone("fvg", "bullish", float(lows[i]), float(highs[i - 2]), i - 1))
-        # Bearish FVG: gap between candle i-2 low and candle i high.
         if highs[i] < lows[i - 2] and (lows[i - 2] - highs[i]) >= min_gap[i]:
             zones.append(Zone("fvg", "bearish", float(lows[i - 2]), float(highs[i]), i - 1))
-
-    # Mark mitigation: price traded back through the zone after formation.
     for z in zones:
         future = slice(z.formed_at + 1, len(df))
-        if z.direction == "bullish":
-            if np.any(lows[future] <= z.bottom):
-                z.mitigated = True
-        else:
-            if np.any(highs[future] >= z.top):
-                z.mitigated = True
+        if z.direction == "bullish" and np.any(lows[future] <= z.bottom):
+            z.mitigated = True
+        if z.direction == "bearish" and np.any(highs[future] >= z.top):
+            z.mitigated = True
     return zones
 
 
 def detect_order_blocks(
     df: pd.DataFrame, breaks: list[StructureBreak], atr_series: pd.Series
 ) -> list[Zone]:
-    """Last opposite candle before a displacement leg that produced a break."""
     opens = df["open"].to_numpy()
     closes = df["close"].to_numpy()
     highs = df["high"].to_numpy()
     lows = df["low"].to_numpy()
     atr_arr = atr_series.to_numpy()
     zones: list[Zone] = []
-
     for brk in breaks:
         i = brk.index
-        if i < 3:
+        if i < 3 or abs(closes[i] - opens[i]) < settings.scanner.ob_displacement_atr * atr_arr[i]:
             continue
-        displacement = abs(closes[i] - opens[i])
-        if displacement < settings.scanner.ob_displacement_atr * atr_arr[i]:
-            continue
-
-        # Bearish break => find last bullish candle (the demand block that failed)
-        # and vice versa. Search a bounded window back.
         for j in range(i - 1, max(i - 15, 0), -1):
             if brk.direction == "bullish" and closes[j] < opens[j]:
                 zones.append(Zone("ob", "bullish", float(highs[j]), float(lows[j]), j))
@@ -287,62 +288,98 @@ def detect_order_blocks(
     return zones
 
 
-# --------------------------------------------------------------------------- #
-#  Liquidity sweeps
-# --------------------------------------------------------------------------- #
 def detect_sweeps(df: pd.DataFrame, swings: list[Swing]) -> list[Sweep]:
-    """
-    A sweep is a wick through a prior swing that closes back on the original side.
-    Sell-side sweep (bullish bias): low pierces a swing low, close reclaims it.
-    Buy-side sweep (bearish bias): high pierces a swing high, close rejects it.
-    """
     highs = df["high"].to_numpy()
     lows = df["low"].to_numpy()
     closes = df["close"].to_numpy()
-    n = len(df)
     lookback = settings.scanner.sweep_lookback
     sweeps: list[Sweep] = []
-
     swing_lows = [s for s in swings if s.kind == "low"]
     swing_highs = [s for s in swings if s.kind == "high"]
-
-    for i in range(n):
+    for i in range(len(df)):
         for s in swing_lows:
-            if not (0 < i - s.index <= lookback):
-                continue
-            if lows[i] < s.price and closes[i] > s.price:
+            if 0 < i - s.index <= lookback and lows[i] < s.price and closes[i] > s.price:
                 sweeps.append(Sweep(i, "bullish", s.price, float(lows[i])))
                 break
         for s in swing_highs:
-            if not (0 < i - s.index <= lookback):
-                continue
-            if highs[i] > s.price and closes[i] < s.price:
+            if 0 < i - s.index <= lookback and highs[i] > s.price and closes[i] < s.price:
                 sweeps.append(Sweep(i, "bearish", s.price, float(highs[i])))
                 break
     return sweeps
 
 
 # --------------------------------------------------------------------------- #
-#  Volume Profile
+#  Absorption: the primary institutional trigger
+# --------------------------------------------------------------------------- #
+def detect_absorption(df: pd.DataFrame, lookback: int = 5) -> Absorption | None:
+    """
+    High volume absorbed into a tight range = passive limit orders eating
+    aggressive flow. Volume Z-score is measured against the prior 20 bars so the
+    current candle cannot inflate its own baseline.
+    """
+    if len(df) < 25:
+        return None
+
+    vol, proxy = _effective_volume(df)
+    mean = vol.rolling(20, min_periods=10).mean().shift(1)
+    std = vol.rolling(20, min_periods=10).std().shift(1).replace(0.0, np.nan)
+    vol_z = (vol - mean) / std
+
+    rng = (df["high"] - df["low"]).astype(float)
+    avg_rng = rng.rolling(20, min_periods=10).mean().shift(1)
+    range_ratio = rng / avg_rng.replace(0.0, np.nan)
+
+    highs = df["high"].to_numpy()
+    lows = df["low"].to_numpy()
+    closes = df["close"].to_numpy()
+
+    for i in range(len(df) - 1, max(len(df) - lookback - 1, 20), -1):
+        z = vol_z.iloc[i]
+        rr = range_ratio.iloc[i]
+        if pd.isna(z) or pd.isna(rr):
+            continue
+        if z < settings.scanner.absorption_z or rr >= settings.scanner.absorption_range_ratio:
+            continue
+        span = highs[i] - lows[i]
+        if span <= 0:
+            continue
+        close_pos = (closes[i] - lows[i]) / span
+        if close_pos >= 0.55:
+            direction, extreme = "bullish", float(lows[i])
+        elif close_pos <= 0.45:
+            direction, extreme = "bearish", float(highs[i])
+        else:
+            continue
+        return Absorption(
+            index=i,
+            direction=direction,
+            price=float(closes[i]),
+            extreme=extreme,
+            volume_z=float(z),
+            range_ratio=float(rr),
+            proxy=proxy,
+        )
+    return None
+
+
+# --------------------------------------------------------------------------- #
+#  Volume profile
 # --------------------------------------------------------------------------- #
 def volume_profile(df: pd.DataFrame, bins: int | None = None) -> VolumeProfile | None:
-    """POC / VAH / VAL with a 70% value area around the point of control."""
-    if df.empty:
+    if df is None or df.empty:
         return None
     bins = bins or settings.scanner.vp_bins
     price = float(df["close"].iloc[-1])
     lo, hi = float(df["low"].min()), float(df["high"].max())
     if hi <= lo:
         return None
-
     edges = np.linspace(lo, hi, bins + 1)
     centers = (edges[:-1] + edges[1:]) / 2
     hist = np.zeros(bins)
-
     highs = df["high"].to_numpy()
     lows = df["low"].to_numpy()
-    vols = df["volume"].to_numpy()
-    for h, l, v in zip(highs, lows, vols):
+    vols, _ = _effective_volume(df)
+    for h, l, v in zip(highs, lows, vols.to_numpy()):
         if v <= 0:
             continue
         a = np.searchsorted(edges, l, side="right") - 1
@@ -350,13 +387,10 @@ def volume_profile(df: pd.DataFrame, bins: int | None = None) -> VolumeProfile |
         a, b = max(a, 0), min(b, bins - 1)
         if b >= a:
             hist[a : b + 1] += v / max(b - a + 1, 1)
-
     poc_idx = int(np.argmax(hist))
     total = hist.sum()
     if total <= 0:
         return VolumeProfile(price, price, price, price)
-
-    # Grow the value area outward from POC until it holds ~70% of volume.
     lo_i = hi_i = poc_idx
     acc = hist[poc_idx]
     while acc < 0.70 * total and (lo_i > 0 or hi_i < bins - 1):
@@ -370,7 +404,6 @@ def volume_profile(df: pd.DataFrame, bins: int | None = None) -> VolumeProfile |
             acc += hist[hi_i]
         else:
             break
-
     return VolumeProfile(
         poc=float(centers[poc_idx]),
         vah=float(centers[hi_i]),
@@ -380,108 +413,105 @@ def volume_profile(df: pd.DataFrame, bins: int | None = None) -> VolumeProfile |
 
 
 # --------------------------------------------------------------------------- #
+#  Macro / options-flow proxy
+# --------------------------------------------------------------------------- #
+def _base_symbol(symbol: str) -> str:
+    s = symbol.upper()
+    for suffix in ("=X", "=F", "-USD"):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+    return s
+
+
+def macro_diverges(symbol: str, direction: str, macro: dict[str, float] | None) -> tuple[bool, str]:
+    """
+    DXY and US10Y as the options-flow proxy.
+
+    DXY up / yields up = dollar demand. A short-dollar trade into that tape is
+    fighting the flow; a long-dollar trade into falling DXY / yields is the
+    mirror. Non-USD crosses are checked against the dollar leg they lean on.
+    """
+    macro = macro or {}
+    dxy = float(macro.get("DXY_pct", 0.0))
+    yld = float(macro.get("US10Y_pct", 0.0))
+    th = 0.05
+    s = _base_symbol(symbol)
+    is_long = direction == "long"
+
+    dxy_up, dxy_down = dxy > th, dxy < -th
+    y_up, y_down = yld > th, yld < -th
+
+    if s.startswith(("XAU", "XAG")) or s in {"GC", "SI"}:
+        if is_long and (dxy_up or y_up):
+            return True, f"long metal vs DXY {dxy:+.2f}% / US10Y {yld:+.2f}%"
+        if not is_long and (dxy_down or y_down):
+            return True, f"short metal vs DXY {dxy:+.2f}% / US10Y {yld:+.2f}%"
+        return False, ""
+
+    if s in {"BTC", "ETH"}:
+        if is_long and dxy_up:
+            return True, f"long crypto vs rising DXY {dxy:+.2f}%"
+        if not is_long and dxy_down:
+            return True, f"short crypto vs falling DXY {dxy:+.2f}%"
+        return False, ""
+
+    if s.endswith("USD"):                 # EURUSD, GBPUSD, AUDUSD ...
+        long_usd = not is_long
+    elif s.startswith("USD"):             # USDJPY, USDCHF ...
+        long_usd = is_long
+    elif "JPY" in s:                      # EURJPY, GBPJPY ... long = short JPY
+        long_usd = not is_long
+    else:
+        long_usd = None
+
+    if long_usd is True and (dxy_down or y_down):
+        return True, f"{direction} {s} needs USD strength, DXY {dxy:+.2f}% / US10Y {yld:+.2f}%"
+    if long_usd is False and (dxy_up or y_up):
+        return True, f"{direction} {s} needs USD weakness, DXY {dxy:+.2f}% / US10Y {yld:+.2f}%"
+    return False, ""
+
+
+# --------------------------------------------------------------------------- #
 #  Confluence engine
 # --------------------------------------------------------------------------- #
-def _synthetic_sweep(df: pd.DataFrame, brk: StructureBreak) -> Sweep:
-    """Represent a structure-only setup when no clean sweep preceded the break."""
-    lo = max(brk.index - 10, 0)
-    if brk.direction == "bullish":
-        extreme = float(df["low"].iloc[lo : brk.index + 1].min())
-    else:
-        extreme = float(df["high"].iloc[lo : brk.index + 1].max())
-    return Sweep(brk.index, brk.direction, brk.level, extreme)
-
-
-def _candidates(
-    df: pd.DataFrame,
-    breaks: list[StructureBreak],
-    sweeps: list[Sweep],
-) -> list[tuple[Sweep, StructureBreak, bool]]:
-    """
-    Build recent (sweep, structure) candidates. Returns tuples of
-    (sweep, break, synthetic_sweep). Prefers sweep-confirmed setups; falls back
-    to structure-only candidates so the relaxed test pipeline can fire.
-    """
-    n = len(df)
-    cutoff = n - 40
-    out: list[tuple[Sweep, StructureBreak, bool]] = []
-
-    # Preferred: a sweep with a confirming MSS within 20 bars.
-    for sweep in reversed(sweeps):
-        if sweep.index < cutoff:
-            break
-        confs = [
-            b for b in breaks
-            if b.direction == sweep.direction
-            and 0 <= b.index - sweep.index <= 20
-            and b.index >= cutoff
-        ]
-        if confs:
-            out.append((sweep, confs[-1], False))
-
-    # Fallback: a recent break with no matching sweep -> synthetic sweep.
-    recent_breaks = [b for b in breaks if b.index >= n - 25]
-    if recent_breaks:
-        b = recent_breaks[-1]
-        has_sweep = any(
-            s.direction == b.direction and b.index - 40 <= s.index <= b.index
-            for s in sweeps
-        )
-        if not has_sweep:
-            out.append((_synthetic_sweep(df, b), b, True))
-
-    return out
-
-
-def _utc_naive_index(df: pd.DataFrame) -> pd.DatetimeIndex:
-    """Return a timezone-naive UTC DatetimeIndex regardless of feed tz."""
-    idx = df.index
-    if isinstance(idx, pd.DatetimeIndex):
-        return idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
-    return pd.to_datetime(idx, utc=True).tz_convert(None)
+def _synthetic_structure(df: pd.DataFrame, ab: Absorption) -> StructureBreak:
+    level = float(df["low"].iloc[max(ab.index - 5, 0) : ab.index + 1].min()) \
+        if ab.direction == "bullish" else \
+        float(df["high"].iloc[max(ab.index - 5, 0) : ab.index + 1].max())
+    return StructureBreak(ab.index, ab.direction, level, False)
 
 
 def detect_judas(df: pd.DataFrame, sweep: Sweep, bias: str) -> bool:
-    """
-    Judas Swing: London sweeps the Asian session high/low and reverses.
-
-    The setup's sweep bar must print inside 07:00-10:00 UTC, pierce the
-    00:00-04:00 UTC Asian extreme, and close back inside it. Bearish sweeps
-    need the Asian high; bullish sweeps need the Asian low.
-    """
     try:
         idx = _utc_naive_index(df)
         ts = idx[sweep.index]
     except (IndexError, TypeError, ValueError):
         return False
-
     if not (7 <= ts.hour < 10):
         return False
-
     same_day = idx.date == ts.date()
     asian = same_day & (idx.hour >= 0) & (idx.hour < 4)
     if not asian.any():
         return False
-
     asian_high = float(df.loc[asian, "high"].max())
     asian_low = float(df.loc[asian, "low"].min())
     bar = df.iloc[sweep.index]
-    high = float(bar["high"])
-    low = float(bar["low"])
-    close = float(bar["close"])
-
     if bias == "bearish":
-        return high > asian_high and close < asian_high
-    return low < asian_low and close > asian_low
+        return float(bar["high"]) > asian_high and float(bar["close"]) < asian_high
+    return float(bar["low"]) < asian_low and float(bar["close"]) > asian_low
 
 
-def scan_symbol(symbol: str, df: pd.DataFrame, engine=None) -> Setup | None:
+def scan_symbol(
+    symbol: str,
+    df: pd.DataFrame,
+    engine=None,
+    macro: dict[str, float] | None = None,
+) -> Setup | None:
     """
-    Full detection pass for one instrument.
+    Institutional detection pass.
 
-    Relaxed for the initial pipeline test: a setup needs at least
-    `min_confluence` factors and must clear the adaptive confidence gate
-    (`min_confidence`, default 0.55) when an `AdaptiveEngine` is supplied.
+    Trigger order: absorption -> VWAP alignment -> matching liquidity sweep ->
+    macro divergence veto. No moving-average crossover exists in this path.
     """
     if df is None or len(df) < 50:
         return None
@@ -492,72 +522,100 @@ def scan_symbol(symbol: str, df: pd.DataFrame, engine=None) -> Setup | None:
     if not swings:
         return None
 
-    breaks = detect_structure(df, swings)
-    if not breaks:
+    absorption = detect_absorption(df)
+    if absorption is None:
         return None
+
+    vwap_series = session_vwap(df)
+    vwap = float(vwap_series.iloc[-1])
+    entry = float(df["close"].iloc[-1])
+    long = absorption.direction == "bullish"
+
+    if long and entry <= vwap:
+        log.info("%s: absorption bullish but price below VWAP - abort", symbol)
+        return None
+    if not long and entry >= vwap:
+        log.info("%s: absorption bearish but price above VWAP - abort", symbol)
+        return None
+
+    diverges, why = macro_diverges(symbol, "long" if long else "short", macro)
+    if diverges:
+        log.info("%s: macro divergence - %s", symbol, why)
+        return None
+
+    sweeps = detect_sweeps(df, swings)
+    matches = [
+        s for s in sweeps
+        if s.direction == absorption.direction
+        and 0 <= absorption.index - s.index <= cfg.sweep_lookback
+    ]
+    if not matches:
+        log.info("%s: absorption without matching sweep - abort", symbol)
+        return None
+    sweep = matches[-1]
+
+    breaks = detect_structure(df, swings)
     fvgs = detect_fvgs(df, atr_series)
     obs = detect_order_blocks(df, breaks, atr_series)
-    sweeps = detect_sweeps(df, swings)
     vp = volume_profile(df)
     if vp is None:
         return None
 
-    candidates = _candidates(df, breaks, sweeps)
-    if not candidates:
-        return None
+    structure = next(
+        (
+            b for b in reversed(breaks)
+            if b.direction == absorption.direction
+            and 0 <= absorption.index - b.index <= 30
+        ),
+        None,
+    ) or _synthetic_structure(df, absorption)
 
-    # Freshest candidate wins.
-    last_sweep, last_break, synthetic = max(candidates, key=lambda c: c[1].index)
-
-    bias = last_sweep.direction  # "bullish" | "bearish"
-    direction = "long" if bias == "bullish" else "short"
-
-    # Value-area positioning is now a scoring factor, not a hard reject.
+    bias = absorption.direction
+    direction = "long" if long else "short"
     region_lo, region_hi = sorted((vp.val, vp.vah))
     relevant_zones = [
         z for z in (*fvgs, *obs)
-        if not z.mitigated
-        and z.direction == bias
-        and z.top >= region_lo
-        and z.bottom <= region_hi
+        if not z.mitigated and z.direction == bias
+        and z.top >= region_lo and z.bottom <= region_hi
     ]
 
     notes = [
-        ("Structure-only break at " if synthetic else
-         f"{'Sell' if bias == 'bullish' else 'Buy'}-side liquidity swept at ")
-        + f"{last_sweep.level:.5f}",
-        f"{'CHoCH' if last_break.is_choch else 'BOS'} {bias} at {last_break.level:.5f}",
-        f"Price in {vp.position} zone (POC {vp.poc:.5f})",
+        f"{'Sell' if long else 'Buy'}-side liquidity swept at {sweep.level:.5f}",
+        f"Absorption volume Z={absorption.volume_z:.2f}, range {absorption.range_ratio:.2f}x average"
+        + (" (feed-volume proxy)" if absorption.proxy else ""),
+        f"VWAP {vwap:.5f} aligned with {direction} bias",
+        f"Intraday value area POC {vp.poc:.5f} ({vp.position})",
     ]
     if relevant_zones:
-        notes.append(f"{sum(z.kind == 'fvg' for z in relevant_zones)} FVG / "
-                     f"{sum(z.kind == 'ob' for z in relevant_zones)} OB in confluence")
+        notes.append(
+            f"{sum(z.kind == 'fvg' for z in relevant_zones)} FVG / "
+            f"{sum(z.kind == 'ob' for z in relevant_zones)} OB in confluence"
+        )
 
     setup = Setup(
         symbol=symbol,
         direction=direction,
         bias=bias,
-        entry=float(df["close"].iloc[-1]),
-        sweep=last_sweep,
-        structure=last_break,
+        entry=entry,
+        sweep=sweep,
+        absorption=absorption,
+        structure=structure,
         vp=vp,
+        vwap=vwap,
         zones=relevant_zones,
         notes=notes,
     )
 
-    # Judas Swing tag: London raid on the Asian range that reverses.
-    if detect_judas(df, last_sweep, bias):
+    if detect_judas(df, sweep, bias):
         setup.pattern = "JUDAS SWING"
         setup.notes[0] = (
             f"JUDAS SWING - London swept Asian "
-            f"{'high' if bias == 'bearish' else 'low'} at {last_sweep.level:.5f}"
+            f"{'high' if bias == 'bearish' else 'low'} at {sweep.level:.5f}"
         )
 
-    # Relaxed confluence threshold (default 2).
     if setup.confluence_count < cfg.min_confluence:
         return None
 
-    # Adaptive confidence gate.
     if engine is not None:
         setup.confidence = engine.confidence(setup_features(setup), setup.prior_confidence)
         if setup.confidence < cfg.min_confidence:
@@ -570,10 +628,10 @@ def scan_symbol(symbol: str, df: pd.DataFrame, engine=None) -> Setup | None:
     return setup
 
 
-if __name__ == "__main__":  # pragma: no cover - manual smoke test
+if __name__ == "__main__":  # pragma: no cover
     from data_feed import get_ohlcv
 
     for sym in settings.symbols:
         frame = get_ohlcv(sym)
         setup = scan_symbol(sym, frame)
-        print(f"{sym}: {'no setup' if setup is None else f'{setup.direction} score={setup.score} {setup.notes}'}")
+        print(f"{sym}: {'none' if setup is None else setup.direction + ' ' + str(setup.score)}")
