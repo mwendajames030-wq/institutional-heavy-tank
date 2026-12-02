@@ -133,7 +133,7 @@ class Store:
 
         # Backfill TP columns and status for rows written before this schema.
         rows = self.conn.execute(
-            "SELECT id, take_profits, outcome, status, tp1 FROM signals"
+            "SELECT id, take_profits, outcome, status, tp1, tp2, tp3, tp4 FROM signals"
         ).fetchall()
         for row in rows:
             tps: list[float] = []
