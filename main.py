@@ -34,11 +34,19 @@ from pathlib import Path
 
 from adaptive import AdaptiveEngine
 from ai_brain import review_setup
-from config import KILL_ZONES, Settings, load_settings
+from config import (
+    CRYPTO_PRIORITY_ZONE,
+    GOLD_KILL_ZONES,
+    KILL_ZONES,
+    MACRO_WINDOW_END_MIN,
+    MACRO_WINDOW_START_MIN,
+    Settings,
+    load_settings,
+)
 from data_feed import get_macro_snapshot, get_ohlcv
 from order_flow import analyse_flow
 from risk_manager import build_trade_plan, validate_plan
-from scanner import scan_symbol, setup_features
+from scanner import atr, scan_symbol, setup_features
 from telegram_notifier import send_alert, send_trade_signal
 
 log = logging.getLogger("heavy_tank")
@@ -200,15 +208,78 @@ class Store:
 
 
 # --------------------------------------------------------------------------- #
-#  Session gate
+#  Session gate (asset-aware)
 # --------------------------------------------------------------------------- #
-def active_session(now: datetime | None = None) -> str | None:
+def _base_symbol(symbol: str) -> str:
+    s = symbol.upper()
+    for suffix in ("=X", "=F", "-USD"):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+    return s
+
+
+def asset_class(symbol: str) -> str:
+    """forex | metals | crypto - drives the dynamic kill-zone map."""
+    s = _base_symbol(symbol)
+    if symbol.upper().endswith("-USD") or s in {"BTC", "ETH"}:
+        return "crypto"
+    if s in {"GC", "SI"} or s.startswith(("XAU", "XAG")):
+        return "metals"
+    return "forex"
+
+
+def _in_zone(t, session) -> bool:
+    return session.start <= t <= session.end
+
+
+def active_session(symbol: str | None = None, now: datetime | None = None) -> str | None:
+    """
+    Dynamic kill zones (UTC):
+        FOREX  - London 07:00-10:00, New York 12:00-15:00.
+        GOLD   - Asian range 00:00-04:00, London sweep 07:00-10:00.
+        CRYPTO - 24/7, with the NY AM window flagged as priority.
+    """
     now = now or datetime.now(timezone.utc)
     t = now.time()
-    for session in KILL_ZONES:
-        if session.start <= t <= session.end:
+    cls = asset_class(symbol) if symbol else "forex"
+
+    if cls == "crypto":
+        if _in_zone(t, CRYPTO_PRIORITY_ZONE):
+            return "Crypto 24/7 - NY AM Priority"
+        return "Crypto 24/7"
+
+    zones = GOLD_KILL_ZONES if cls == "metals" else KILL_ZONES
+    for session in zones:
+        if _in_zone(t, session):
             return session.name
     return None
+
+
+def in_macro_window(now: datetime | None = None) -> bool:
+    """20-minute macro timing: entries only between :50 and :10 past the hour."""
+    now = now or datetime.now(timezone.utc)
+    return now.minute >= MACRO_WINDOW_START_MIN or now.minute <= MACRO_WINDOW_END_MIN
+
+
+def _macro_insight(macro: dict[str, float], verdict) -> str:
+    """Prefer the LLM's reasoning line; otherwise a compact macro read."""
+    raw = (getattr(verdict, "llm_comment", None) or "").strip()
+    if raw:
+        rows = [r.strip() for r in raw.splitlines() if r.strip()]
+        reason = next(
+            (r for r in rows if r.upper() not in ("APPROVE", "VETO")), ""
+        )
+        if reason:
+            return reason
+
+    dxy = float(macro.get("DXY_pct", 0.0))
+    yields = float(macro.get("US10Y_pct", 0.0))
+    dxy_state = "firm" if dxy > 0.05 else "soft" if dxy < -0.05 else "flat"
+    yield_state = "rising" if yields > 0.05 else "cooling" if yields < -0.05 else "flat"
+    return (
+        f"DXY {dxy:+.2f}% ({dxy_state}) | US10Y {yields:+.2f}% ({yield_state}) - "
+        "macro filter cleared for this setup."
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -216,12 +287,6 @@ def active_session(now: datetime | None = None) -> str | None:
 # --------------------------------------------------------------------------- #
 def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session: bool = False) -> list[dict]:
     emitted: list[dict] = []
-
-    session = active_session()
-    if session is None and not ignore_session:
-        log.info("Outside kill zones - tank idling")
-        return emitted
-    log.info("Active session: %s", session or "IGNORED (manual)")
 
     # Circuit breaker.
     daily_loss = store.daily_realised_pct(cfg.account_balance)
@@ -237,6 +302,14 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
 
     for symbol in cfg.symbols:
         try:
+            session = active_session(symbol)
+            if session is None and not ignore_session:
+                log.info(
+                    "%s: outside %s kill zone - skipping",
+                    symbol, asset_class(symbol),
+                )
+                continue
+
             df = get_ohlcv(symbol, cfg.timeframe, cfg.bars)
             if df.empty or len(df) < 50:
                 log.warning("%s: insufficient data (%d bars)", symbol, len(df))
@@ -259,6 +332,10 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 log.info("%s: rejected at risk stage", symbol)
                 continue
 
+            if not ignore_session and not in_macro_window():
+                log.info("%s: Outside 20m Macro - entry skipped", symbol)
+                continue
+
             if store.was_recent(symbol, plan.direction):
                 log.info("%s: duplicate %s signal within cooldown", symbol, plan.direction)
                 continue
@@ -272,10 +349,14 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 sl=plan.stop_loss,
                 tps=[tp.price for tp in plan.take_profits],
                 reasoning=reasoning,
+                tp_rrs=[tp.rr for tp in plan.take_profits],
                 lots=plan.lots,
                 risk_pct=plan.risk_pct,
                 score=setup.score,
                 timeframe=cfg.timeframe,
+                macro_insight=_macro_insight(macro, verdict),
+                pattern=setup.pattern,
+                session_label=session,
             )
 
             sig_id = store.log_signal(
@@ -306,6 +387,55 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
     return emitted
 
 
+def send_test_signal(cfg: Settings, store: Store) -> bool:
+    """
+    Broadcast a format test using live EURUSD price geometry.
+
+    Used by the workflow's manual `test_signal` input to prove the JTECH layout
+    end-to-end without waiting for a full confluence setup.
+    """
+    symbol = "EURUSD=X"
+    df = get_ohlcv(symbol, cfg.timeframe, cfg.bars)
+    if df.empty or len(df) < 50:
+        log.warning("Test signal skipped: no EURUSD data")
+        return False
+
+    entry = float(df["close"].iloc[-1])
+    atr_val = float(atr(df, cfg.risk.atr_period).iloc[-1])
+    distance = max(1.5 * atr_val, entry * 0.0008)
+    sl = entry - distance
+    ratios = cfg.risk.tp_ratios
+    tps = [entry + rr * distance for rr in ratios]
+
+    macro = get_macro_snapshot()
+    dxy = float(macro.get("DXY_pct", 0.0))
+    yields = float(macro.get("US10Y_pct", 0.0))
+    insight = (
+        f"DXY {dxy:+.2f}% | US10Y {yields:+.2f}% - "
+        "live engine preview broadcast."
+    )
+
+    ok = send_trade_signal(
+        symbol=symbol,
+        direction="long",
+        entry=entry,
+        sl=sl,
+        tps=tps,
+        reasoning="JTECH premium format preview - live engine online.",
+        tp_rrs=ratios,
+        lots=0.10,
+        risk_pct=cfg.risk.max_risk_per_trade * 100,
+        score=90,
+        timeframe=cfg.timeframe,
+        macro_insight=insight,
+        hook="\U0001F4B0 MASSIVE ASYMMETRIC SETUP",
+        session_label=active_session(symbol) or "JTECH 24/5 Desk",
+    )
+    store.log_event("info", f"Test signal broadcast: {ok}")
+    log.info("Test signal broadcast: %s", ok)
+    return ok
+
+
 # --------------------------------------------------------------------------- #
 #  CLI
 # --------------------------------------------------------------------------- #
@@ -329,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--symbols", type=str, default="", help="comma-separated override")
     parser.add_argument("--ignore-session", action="store_true", help="scan outside kill zones")
     parser.add_argument("--force-run", action="store_true", help="bypass kill-zone gate and scan now")
+    parser.add_argument("--test-signal", action="store_true", help="broadcast a JTECH format test signal")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -358,6 +489,9 @@ def main(argv: list[str] | None = None) -> int:
 
     stop = {"run": True}
     _install_signal_handlers(stop)
+
+    if args.test_signal:
+        send_test_signal(cfg, store)
 
     try:
         while stop["run"]:

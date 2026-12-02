@@ -60,8 +60,21 @@ class Session:
 KILL_ZONES: tuple[Session, ...] = (
     Session("London Open", time(7, 0), time(10, 0)),
     Session("New York AM", time(12, 0), time(15, 0)),
-    Session("London/NY Overlap", time(12, 0), time(16, 0)),
 )
+
+# Asset-specific windows (UTC). Traded only when the relevant window is open;
+# crypto is 24/7 with a NY-AM priority flag handled in main.active_session().
+FOREX_KILL_ZONES: tuple[Session, ...] = KILL_ZONES
+GOLD_KILL_ZONES: tuple[Session, ...] = (
+    Session("Asian Range", time(0, 0), time(4, 0)),
+    Session("London Sweep", time(7, 0), time(10, 0)),
+)
+CRYPTO_PRIORITY_ZONE: Session = Session("NY AM Priority", time(12, 0), time(15, 0))
+
+# 20-minute macro timing window: entries only fire in the last 10 minutes of
+# one hour and the first 10 minutes of the next (:50 -> :10).
+MACRO_WINDOW_START_MIN = 50
+MACRO_WINDOW_END_MIN = 10
 
 
 @dataclass(frozen=True)

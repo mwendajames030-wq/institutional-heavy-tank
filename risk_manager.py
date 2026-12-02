@@ -26,6 +26,12 @@ from scanner import Setup, atr, find_swings
 
 log = logging.getLogger("heavy_tank.risk")
 
+# Hard marketing/execution locks: TP3 must be at least 1:10 and TP4 at least
+# 1:15 (1:20 on the default ladder). The ladder is fixed, so every published
+# signal advertises the same heavy-hitter structure.
+TP3_MIN_RR = 10.0
+TP4_MIN_RR = 15.0
+
 
 @dataclass
 class TakeProfit:
@@ -134,20 +140,34 @@ def build_trade_plan(
         price = setup.entry + rr * stop_distance if long else setup.entry - rr * stop_distance
         tps.append(TakeProfit(rr=rr, price=price, weight=weight))
 
-    # Runway: distance to the next opposing liquidity pool (swing) in R multiples.
+    if len(tps) < 4 or tps[2].rr < TP3_MIN_RR or tps[3].rr < TP4_MIN_RR:
+        log.info(
+            "%s: TP ladder does not lock 1:%.0f / 1:%.0f - aborting",
+            setup.symbol, TP3_MIN_RR, TP4_MIN_RR,
+        )
+        return None
+
+    # Structural room: distance to the *major* opposing liquidity pool in R
+    # multiples. TP3 is locked at 1:10, so the market must actually contain a
+    # pool at least 10R away or the trade is aborted.
     swings = find_swings(df, settings.scanner.swing_lookback)
     if long:
         pools = [s.price for s in swings if s.kind == "high" and s.price > setup.entry]
-        target = min(pools) if pools else float(df["high"].iloc[-50:].max())
+        fallback = float(df["high"].iloc[-50:].max())
     else:
         pools = [s.price for s in swings if s.kind == "low" and s.price < setup.entry]
-        target = max(pools) if pools else float(df["low"].iloc[-50:].min())
-    # Ignore pools sitting almost on top of entry - they are noise, not runway.
-    pools = [p for p in pools if abs(p - setup.entry) >= 1.0 * stop_distance]
-    if pools:
-        target = min(pools) if long else max(pools)
-    runway_rr = abs(target - setup.entry) / stop_distance if stop_distance else 0.0
+        fallback = float(df["low"].iloc[-50:].min())
 
+    distances = [abs(p - setup.entry) / stop_distance for p in pools]
+    distances.append(abs(fallback - setup.entry) / stop_distance)
+    runway_rr = max(distances) if distances else 0.0
+
+    if runway_rr < TP3_MIN_RR:
+        log.info(
+            "%s: structural room %.2fR below TP3 lock %.0fR - aborting",
+            setup.symbol, runway_rr, TP3_MIN_RR,
+        )
+        return None
     if runway_rr < cfg.min_rr:
         log.info("%s: runway %.2fR below minimum %.2fR - rejecting", setup.symbol, runway_rr, cfg.min_rr)
         return None
@@ -193,6 +213,12 @@ def validate_plan(plan: TradePlan, cfg: RiskConfig | None = None) -> bool:
         return False
     if plan.rr_to_first < cfg.min_rr:
         log.warning("%s rejected: first TP %.2fR < %.2fR", plan.symbol, plan.rr_to_first, cfg.min_rr)
+        return False
+    if len(plan.take_profits) < 4:
+        log.warning("%s rejected: incomplete TP ladder", plan.symbol)
+        return False
+    if plan.take_profits[2].rr < TP3_MIN_RR or plan.take_profits[3].rr < TP4_MIN_RR:
+        log.warning("%s rejected: TP3/TP4 below 1:10 / 1:15 lock", plan.symbol)
         return False
     if plan.lots <= 0:
         return False

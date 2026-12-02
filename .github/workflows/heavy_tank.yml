@@ -4,7 +4,12 @@ on:
   schedule:
     # Every 5 minutes (GitHub's minimum granularity; runs can be slightly delayed).
     - cron: "*/5 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      test_signal:
+        description: "Broadcast a JTECH format test signal"
+        type: boolean
+        default: false
 
 # Never let two passes overlap; the next scheduled run waits for the current one.
 concurrency:
@@ -58,4 +63,8 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run Heavy Tank (single pass)
-        run: python main.py --once --force-run --verbose
+        run: |
+          EXTRA=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then EXTRA="--force-run"; fi
+          if [ "${{ github.event.inputs.test_signal }}" = "true" ]; then EXTRA="$EXTRA --test-signal"; fi
+          python main.py --once --verbose $EXTRA

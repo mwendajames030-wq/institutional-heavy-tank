@@ -98,6 +98,7 @@ class Setup:
     vp: VolumeProfile
     zones: list[Zone] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    pattern: str = "Standard Sweep"   # or "JUDAS SWING"
     confidence: float = 0.0   # filled by the adaptive engine
 
     @property
@@ -432,6 +433,48 @@ def _candidates(
     return out
 
 
+def _utc_naive_index(df: pd.DataFrame) -> pd.DatetimeIndex:
+    """Return a timezone-naive UTC DatetimeIndex regardless of feed tz."""
+    idx = df.index
+    if isinstance(idx, pd.DatetimeIndex):
+        return idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
+    return pd.to_datetime(idx, utc=True).tz_convert(None)
+
+
+def detect_judas(df: pd.DataFrame, sweep: Sweep, bias: str) -> bool:
+    """
+    Judas Swing: London sweeps the Asian session high/low and reverses.
+
+    The setup's sweep bar must print inside 07:00-10:00 UTC, pierce the
+    00:00-04:00 UTC Asian extreme, and close back inside it. Bearish sweeps
+    need the Asian high; bullish sweeps need the Asian low.
+    """
+    try:
+        idx = _utc_naive_index(df)
+        ts = idx[sweep.index]
+    except (IndexError, TypeError, ValueError):
+        return False
+
+    if not (7 <= ts.hour < 10):
+        return False
+
+    same_day = idx.date == ts.date()
+    asian = same_day & (idx.hour >= 0) & (idx.hour < 4)
+    if not asian.any():
+        return False
+
+    asian_high = float(df.loc[asian, "high"].max())
+    asian_low = float(df.loc[asian, "low"].min())
+    bar = df.iloc[sweep.index]
+    high = float(bar["high"])
+    low = float(bar["low"])
+    close = float(bar["close"])
+
+    if bias == "bearish":
+        return high > asian_high and close < asian_high
+    return low < asian_low and close > asian_low
+
+
 def scan_symbol(symbol: str, df: pd.DataFrame, engine=None) -> Setup | None:
     """
     Full detection pass for one instrument.
@@ -501,6 +544,14 @@ def scan_symbol(symbol: str, df: pd.DataFrame, engine=None) -> Setup | None:
         zones=relevant_zones,
         notes=notes,
     )
+
+    # Judas Swing tag: London raid on the Asian range that reverses.
+    if detect_judas(df, last_sweep, bias):
+        setup.pattern = "JUDAS SWING"
+        setup.notes[0] = (
+            f"JUDAS SWING - London swept Asian "
+            f"{'high' if bias == 'bearish' else 'low'} at {last_sweep.level:.5f}"
+        )
 
     # Relaxed confluence threshold (default 2).
     if setup.confluence_count < cfg.min_confluence:
