@@ -102,6 +102,7 @@ class TelegramConfig:
 class LLMConfig:
     openai_key: str | None
     openai_model: str
+    openai_base_url: str | None
     ollama_base_url: str
     ollama_model: str
 
@@ -157,6 +158,7 @@ def load_settings() -> Settings:
         llm=LLMConfig(
             openai_key=_env("OPENAI_API_KEY"),
             openai_model=_env("OPENAI_MODEL", "gpt-4o-mini"),
+            openai_base_url=_env("OPENAI_BASE_URL"),
             ollama_base_url=_env("OLLAMA_BASE_URL", ""),
             ollama_model=_env("OLLAMA_MODEL", "llama3.1"),
         ),

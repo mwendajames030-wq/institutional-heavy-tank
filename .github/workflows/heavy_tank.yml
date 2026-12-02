@@ -22,6 +22,7 @@ jobs:
       # Optional LLM reviewer; empty key simply disables it.
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+      OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
       # Signals only. Flip to "false" only when you have a broker in the runner.
       DRY_RUN: "true"
       ACCOUNT_BALANCE: "10000"

@@ -12,6 +12,7 @@ river>=0.21; python_version >= "3.11"
 # ---- LLM orchestration (optional at runtime; lazy-imported) ----
 langchain>=0.3
 langchain-community>=0.3
+langchain-openai>=0.2
 openai>=1.40
 
 # ---- Market data / brokerage ----

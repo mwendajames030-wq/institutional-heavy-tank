@@ -234,7 +234,15 @@ def _llm_review(setup: Setup, flow: FlowState | None, macro: dict[str, float]) -
         if settings.llm.openai_key:
             from langchain_openai import ChatOpenAI  # type: ignore
 
-            llm = ChatOpenAI(model=settings.llm.openai_model, temperature=0.0, timeout=20)
+            kwargs = {
+                "model": settings.llm.openai_model,
+                "temperature": 0.0,
+                "timeout": 20,
+            }
+            if settings.llm.openai_base_url:
+                # OpenAI-compatible providers (Groq, OpenRouter, vLLM...) work here.
+                kwargs["base_url"] = settings.llm.openai_base_url
+            llm = ChatOpenAI(**kwargs)
             return str(llm.invoke(prompt).content).strip()
 
         from langchain_community.chat_models import ChatOllama  # type: ignore
