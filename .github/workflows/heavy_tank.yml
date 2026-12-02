@@ -10,6 +10,10 @@ on:
         description: "Broadcast a JTECH format test signal"
         type: boolean
         default: false
+      live:
+        description: "Continuous low-latency scanning (5h45 max)"
+        type: boolean
+        default: false
 
 # Never let two passes overlap; the next scheduled run waits for the current one.
 concurrency:
@@ -19,7 +23,7 @@ concurrency:
 jobs:
   scan-and-signal:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 350
     env:
       # Telegram routing (repo -> Settings -> Secrets and variables -> Actions).
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -62,9 +66,13 @@ jobs:
           # River is mandatory here (Python 3.11), so a broken ML install fails loudly.
           pip install -r requirements.txt
 
-      - name: Run Heavy Tank (single pass)
+      - name: Run Heavy Tank
         run: |
-          EXTRA=""
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then EXTRA="--force-run"; fi
-          if [ "${{ github.event.inputs.test_signal }}" = "true" ]; then EXTRA="$EXTRA --test-signal"; fi
-          python main.py --once --verbose $EXTRA
+          if [ "${{ github.event.inputs.live }}" = "true" ]; then
+            python main.py --live --interval 5 --group-size 8 --verbose
+          else
+            EXTRA=""
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then EXTRA="--force-run"; fi
+            if [ "${{ github.event.inputs.test_signal }}" = "true" ]; then EXTRA="$EXTRA --test-signal"; fi
+            python main.py --once --verbose $EXTRA
+          fi

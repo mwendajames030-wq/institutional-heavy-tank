@@ -23,6 +23,7 @@ Run modes:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import signal as os_signal
@@ -458,6 +459,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Institutional Heavy Tank")
     parser.add_argument("--once", action="store_true", help="single pass then exit")
     parser.add_argument("--loop", action="store_true", help="continuous loop")
+    parser.add_argument("--live", action="store_true", help="continuous low-latency mode (rotating groups)")
+    parser.add_argument("--group-size", type=int, default=8, help="symbols per live sweep")
     parser.add_argument("--interval", type=int, default=300, help="seconds between passes")
     parser.add_argument("--symbols", type=str, default="", help="comma-separated override")
     parser.add_argument("--ignore-session", action="store_true", help="scan outside kill zones")
@@ -473,14 +476,15 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_settings()
     if args.symbols:
-        import dataclasses
-
         cfg = dataclasses.replace(
             cfg, symbols=tuple(s.strip().upper() for s in args.symbols.split(",") if s.strip())
         )
 
     if not args.once and not args.loop:
         args.once = True
+    if args.live:
+        args.loop = True
+        args.once = False
 
     store = Store(cfg.sqlite_path)
     engine = AdaptiveEngine(path=Path(__file__).resolve().parent / "adaptive_engine.pkl")
@@ -496,21 +500,50 @@ def main(argv: list[str] | None = None) -> int:
     if args.test_signal:
         send_test_signal(cfg, store)
 
-    try:
-        while stop["run"]:
-            run_pass(
-                cfg,
-                store,
-                engine,
-                ignore_session=args.ignore_session or args.force_run,
-            )
-            if args.once:
+    def _sleep(seconds: int) -> None:
+        for _ in range(max(1, seconds)):
+            if not stop["run"]:
                 break
-            log.info("Sleeping %ds until next pass", args.interval)
-            for _ in range(args.interval):
+            time.sleep(1)
+
+    try:
+        if args.live:
+            # Low-latency mode: sweep a rotating slice of the basket, then
+            # immediately move to the next slice. Full coverage lands every
+            # (group_size x cadence), but every cycle produces fresh checks.
+            symbols = list(cfg.symbols)
+            size = max(1, args.group_size)
+            groups = [symbols[i:i + size] for i in range(0, len(symbols), size)]
+            log.info(
+                "LIVE mode | %d symbols in %d groups | cadence %ds + sweep time",
+                len(symbols), len(groups), args.interval,
+            )
+            gi = 0
+            while stop["run"]:
+                group = groups[gi % len(groups)]
+                log.info("LIVE sweep %d/%d | %s", gi % len(groups) + 1, len(groups), ",".join(group))
+                run_pass(
+                    dataclasses.replace(cfg, symbols=tuple(group)),
+                    store,
+                    engine,
+                    ignore_session=True,
+                )
+                gi += 1
                 if not stop["run"]:
                     break
-                time.sleep(1)
+                _sleep(args.interval)
+        else:
+            while stop["run"]:
+                run_pass(
+                    cfg,
+                    store,
+                    engine,
+                    ignore_session=args.ignore_session or args.force_run,
+                )
+                if args.once:
+                    break
+                log.info("Sleeping %ds until next pass", args.interval)
+                _sleep(args.interval)
     finally:
         store.log_event("info", "Tank shutdown")
         store.close()
