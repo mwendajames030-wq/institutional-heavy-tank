@@ -180,10 +180,21 @@ def _effective_volume(df: pd.DataFrame) -> tuple[pd.Series, bool]:
     return proxy, True
 
 
+def _profile_volume(df: pd.DataFrame) -> tuple[pd.Series, bool]:
+    """Volume-at-price weight: real volume, or range as the activity proxy."""
+    vol = df["volume"].astype(float)
+    if (vol > 0).mean() >= 0.30:
+        return vol, False
+    rng = (df["high"] - df["low"]).astype(float)
+    proxy = rng.replace(0.0, np.nan)
+    proxy = proxy.fillna(proxy.median()).fillna(1e-9)
+    return proxy, True
+
+
 def session_vwap(df: pd.DataFrame) -> pd.Series:
     """Session-anchored VWAP (UTC day reset)."""
     typical = (df["high"] + df["low"] + df["close"]) / 3.0
-    vol, _ = _effective_volume(df)
+    vol, _ = _profile_volume(df)
     idx = _utc_naive_index(df)
     day = pd.Series(idx.date, index=df.index)
     pv = (typical * vol).groupby(day).cumsum()
@@ -378,7 +389,7 @@ def volume_profile(df: pd.DataFrame, bins: int | None = None) -> VolumeProfile |
     hist = np.zeros(bins)
     highs = df["high"].to_numpy()
     lows = df["low"].to_numpy()
-    vols, _ = _effective_volume(df)
+    vols, _ = _profile_volume(df)
     for h, l, v in zip(highs, lows, vols.to_numpy()):
         if v <= 0:
             continue
