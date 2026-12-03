@@ -23,15 +23,20 @@ on:
         description: "Run one forced scan pass, no state commit, no chain"
         type: boolean
         default: false
+      forced_live:
+        description: "Run one forced live block, persist state, then resume the chain"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   actions: write
 
 # One live block at a time. A newly queued block replaces the older pending one.
-# Format previews run in their own group and never touch the chain or git state.
+# Format previews and forced-live blocks run in isolated groups so the chain
+# cannot cancel them while they are waiting for a slot.
 concurrency:
-  group: heavy-tank-${{ github.event.inputs.test_signal == 'true' && 'test' || github.event.inputs.manual_scan == 'true' && 'manual' || 'institutional' }}
+  group: heavy-tank-${{ github.event.inputs.test_signal == 'true' && 'test' || github.event.inputs.manual_scan == 'true' && 'manual' || github.event.inputs.forced_live == 'true' && 'forced' || 'institutional' }}
   cancel-in-progress: false
 
 jobs:
@@ -86,7 +91,7 @@ jobs:
         if: github.event.inputs.test_signal != 'true' && github.event.inputs.manual_scan != 'true'
         run: |
           EXTRA=""
-          if [ "${{ github.event.inputs.force }}" = "true" ]; then EXTRA="--force-run"; fi
+          if [ "${{ github.event.inputs.force }}" = "true" ] || [ "${{ github.event.inputs.forced_live }}" = "true" ]; then EXTRA="--force-run"; fi
           set +e
           timeout -k 30 240 python main.py --live --interval 5 --group-size 8 --verbose $EXTRA
           code=$?

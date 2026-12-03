@@ -35,5 +35,9 @@ Each block:
 ## Manual controls
 
 - `test_signal=true` — broadcast a format preview and stop; no chain.
+- `manual_scan=true` — one forced scan pass, no persistence, no chain.
+- `forced_live=true` — one forced live block in an isolated concurrency group;
+  persists any pending signal and then resumes the normal chain so the 5-minute
+  retest can confirm it.
 - `force=true` — bypass kill zones for that block.
 - `chain=false` — run one block and stop; used for maintenance.
