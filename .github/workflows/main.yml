@@ -33,11 +33,12 @@ permissions:
   actions: write
 
 # One live block at a time. A newly queued block replaces the older pending one.
-# Format previews and forced-live blocks run in isolated groups so the chain
-# cannot cancel them while they are waiting for a slot.
+# Format previews and manual scans run in isolated groups. A forced-live block
+# joins the live group and cancels the current block so two writers can never
+# race on heavy_tank.db.
 concurrency:
-  group: heavy-tank-${{ github.event.inputs.test_signal == 'true' && 'test' || github.event.inputs.manual_scan == 'true' && 'manual' || github.event.inputs.forced_live == 'true' && 'forced' || 'institutional' }}
-  cancel-in-progress: false
+  group: heavy-tank-${{ github.event.inputs.test_signal == 'true' && 'test' || github.event.inputs.manual_scan == 'true' && 'manual' || 'institutional' }}
+  cancel-in-progress: ${{ github.event.inputs.forced_live == 'true' }}
 
 jobs:
   scan-and-confirm:
