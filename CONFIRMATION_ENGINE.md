@@ -2,9 +2,20 @@
 
 ## Signal lifecycle
 
+Every pass runs two independent stages, in this order:
+
+1. **Scan** — fresh OHLCV is fetched for the active basket and
+   `scanner.scan_for_absorption()` runs on every pass, even when
+   `pending_signals` is empty. The scanner is never gated by the queue.
+2. **Confirm** — `process_pending_signals()` checks every pending row after the
+   scan. Both stages always run; there is no `if pending: ... else: ...` branch.
+
+Inside the scan:
+
 1. **Detect** — absorption plus the soft VWAP bias passes. Sweep, daily bias,
    daily levels and macro divergence are logged as context, never blockers.
-2. **Stage** — the setup is written to `pending_signals`, not Telegram.
+2. **Stage** — an eligible setup is written to `pending_signals`, not Telegram.
+   New hits append to the queue and stack alongside older pending rows.
    - `ts_utc`, entry, stop, dynamic 100+ pip TP ladder, derived R multiples,
      features, absorption extreme, and the `daily_line` captured at detection.
 3. **Retest** — every live block checks pending rows after 5 minutes.

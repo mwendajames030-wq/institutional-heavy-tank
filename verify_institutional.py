@@ -165,6 +165,42 @@ def main() -> int:
         ).fetchone()[0] == "DISCARDED"
         assert pstore.all_outcomes()[-1]["outcome"] == "fakeout"
 
+    # Continuous scan: run_pass must scan and confirm on every pass, even when
+    # the pending queue is empty. The scanner is never gated by the queue.
+    import dataclasses
+    from unittest.mock import patch
+
+    import main as tank
+    from config import settings
+
+    with tempfile.TemporaryDirectory() as tmp:
+        astore = Store(str(Path(tmp) / "arch.db"))
+        aengine = AdaptiveEngine(path=Path(tmp) / "arch.pkl")
+        cfg = dataclasses.replace(settings, symbols=("EURUSD=X",))
+        calls: list[str] = []
+        with patch.object(
+            tank, "process_pending_signals",
+            side_effect=lambda *a, **k: calls.append("confirm"),
+        ), patch.object(
+            tank, "scan_for_absorption",
+            side_effect=lambda *a, **k: calls.append("scan") or None,
+        ), patch.object(
+            tank, "get_ohlcv", return_value=_frame(),
+        ), patch.object(
+            tank, "get_macro_snapshot", return_value={},
+        ), patch.object(
+            tank, "build_daily_context", return_value=None,
+        ), patch.object(
+            tank, "active_session", return_value=None,
+        ), patch.object(
+            tank, "resolve_open_signals", return_value=None,
+        ):
+            tank.run_pass(cfg, astore, aengine)
+        assert calls == ["scan", "confirm"], calls
+        assert astore.pending_all() == []
+        astore.close()
+
+    print("VERIFY_CONTINUOUS_SCAN_OK")
     print("VERIFY_PENDING_OK")
     print("VERIFY_INSTITUTIONAL_OK")
     print(

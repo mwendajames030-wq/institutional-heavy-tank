@@ -739,6 +739,24 @@ def scan_symbol(
     return setup
 
 
+def scan_for_absorption(
+    symbol: str,
+    df: pd.DataFrame,
+    engine=None,
+    macro: dict[str, float] | None = None,
+    daily: DailyContext | None = None,
+):
+    """Explicit continuous-scan entry point used by the live loop.
+
+    The scan is deliberately independent from the pending confirmation queue.
+    Every pass calls this on fresh OHLCV, whether or not older absorptions are
+    still waiting for their five-minute retest.
+    """
+    return scan_symbol(
+        symbol, df, engine=engine, macro=macro, daily=daily
+    )
+
+
 if __name__ == "__main__":  # pragma: no cover
     from data_feed import get_ohlcv
 

@@ -3,10 +3,14 @@ main.py
 =======
 The execution loop for the Institutional Heavy Tank.
 
-Pipeline per bar (one pass = one "tick" of the tank):
+Pipeline per pass (one pass = one "tick" of the tank):
 
-    Kill Zone?  ->  Fetch OHLCV  ->  Absorption/VWAP Scan
-                ->  Risk Plan   ->  Pending 5m Retest  ->  Telegram Signal  ->  SQLite log
+    Fetch OHLCV  ->  Absorption/VWAP Scan  ->  Session Gate  ->  Risk Plan
+                ->  Pending Queue  ->  Pending 5m Retest  ->  Telegram  ->  SQLite
+
+The scan and the pending confirmation are independent stages. Both run on every
+pass. A non-empty confirmation queue never stops the scanner from looking for
+new absorption.
 
 Everything is side-effect-guarded:
     * `DRY_RUN=true` (default) emits signals but never places live orders.
@@ -49,7 +53,7 @@ from daily_context import build_daily_context
 from data_feed import get_macro_snapshot, get_ohlcv
 from order_flow import analyse_flow
 from risk_manager import build_trade_plan, pips_between, pip_size, validate_plan
-from scanner import atr, scan_symbol, setup_features
+from scanner import atr, scan_for_absorption, setup_features
 from telegram_notifier import send_alert, send_trade_signal
 
 log = logging.getLogger("heavy_tank")
@@ -683,7 +687,9 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
 def process_pending_signals(store: Store, engine: AdaptiveEngine, cfg: Settings) -> list[dict]:
     """Check every pending absorption, regardless of the session gate."""
     confirmed: list[dict] = []
-    for row in store.pending_all():
+    pending = store.pending_all()
+    log.info("PENDING CHECK | %d pending", len(pending))
+    for row in pending:
         try:
             created = _parse_ts(row["ts_utc"])
             if created is None:
@@ -794,35 +800,38 @@ def _institutional_insight(setup, plan, macro: dict[str, float]) -> str:
 # --------------------------------------------------------------------------- #
 #  One pass of the tank
 # --------------------------------------------------------------------------- #
-def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session: bool = False) -> list[dict]:
+def scan_for_new_setups(
+    cfg: Settings,
+    store: Store,
+    engine: AdaptiveEngine,
+    ignore_session: bool = False,
+) -> list[dict]:
+    """Always scan fresh 15m data and queue every eligible absorption.
+
+    This stage is independent of the pending confirmation queue. It runs on
+    every pass, even when `pending_signals` is empty, and appends new setups
+    instead of replacing or waiting on older ones.
+    """
     emitted: list[dict] = []
 
-    # Confirmation checks run first: a pending absorption that was created
-    # inside a kill zone must still be graded even if the session closes.
-    process_pending_signals(store, engine, cfg)
-
-    # Circuit breaker.
+    # Circuit breaker: keep scanning for visibility, but do not queue new risk.
     daily_loss = store.daily_realised_pct(cfg.account_balance)
-    if daily_loss <= -cfg.risk.max_daily_loss * 100:
+    halted = daily_loss <= -cfg.risk.max_daily_loss * 100
+    if halted:
         msg = f"Daily loss halt ({daily_loss:+.2f}%) - no new signals today"
         log.warning(msg)
         store.log_event("warn", msg)
         send_alert(msg)
-        return emitted
 
     macro = get_macro_snapshot()
+    log.info("SCAN START | %d symbols | timeframe=%s", len(cfg.symbols), cfg.timeframe)
     log.info("Macro snapshot: %s", macro)
 
     for symbol in cfg.symbols:
         try:
             session = active_session(symbol)
-            if session is None and not ignore_session:
-                log.info(
-                    "%s: outside %s kill zone - skipping",
-                    symbol, asset_class(symbol),
-                )
-                continue
 
+            # Fresh OHLCV on every pass, regardless of the pending queue.
             df = get_ohlcv(symbol, cfg.timeframe, cfg.bars)
             if df.empty or len(df) < 50:
                 log.warning("%s: insufficient data (%d bars)", symbol, len(df))
@@ -836,11 +845,30 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
 
             daily_df = get_ohlcv(symbol, "1d", 180)
             daily = build_daily_context(symbol, df, daily_df)
-            setup = scan_symbol(
+            setup = scan_for_absorption(
                 symbol, df, engine=engine, macro=macro, daily=daily
             )
             if setup is None:
-                log.info("%s: no confluence setup", symbol)
+                log.info("%s: no absorption trigger", symbol)
+                continue
+
+            log.info(
+                "SCAN HIT | %s %s | absorption extreme=%.5f | score=%s",
+                symbol, setup.direction, setup.absorption.extreme, setup.score,
+            )
+
+            if halted:
+                log.info("%s: daily loss halt - setup not queued", symbol)
+                continue
+
+            # Session gate is an entry gate, not a scanner gate. The scan above
+            # already ran; outside a kill zone the setup is observed but not
+            # added to the confirmation queue.
+            if session is None and not ignore_session:
+                log.info(
+                    "%s: setup found outside %s kill zone - not queued",
+                    symbol, asset_class(symbol),
+                )
                 continue
 
             flow = analyse_flow(df)
@@ -904,6 +932,20 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
             log.exception("%s: unhandled error - %s", symbol, exc)
             store.log_event("error", f"{symbol}: {exc}")
 
+    log.info("SCAN COMPLETE | %d new pending", len(emitted))
+    return emitted
+
+
+def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session: bool = False) -> list[dict]:
+    """Scan for new setups first, then confirm older pending absorptions.
+
+    Both stages run on every pass. There is no `if pending: ... else: ...`
+    branch, so the scanner cannot be starved by the confirmation queue.
+    """
+    emitted = scan_for_new_setups(
+        cfg, store, engine, ignore_session=ignore_session
+    )
+    process_pending_signals(store, engine, cfg)
     return emitted
 
 
