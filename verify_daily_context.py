@@ -172,7 +172,7 @@ def main() -> int:
     assert "BULLISH BIAS" in plan.daily_line
     assert "PDH" in plan.target_label, plan.target_label
 
-    # A daily level sitting directly ahead vetoes the plan.
+    # A daily level sitting directly ahead is context only; it must not veto.
     blocked = _context(prior_vah=1.0015)
     setup_blocked = scan_symbol(
         "EURUSD=X", _setup_frame(), macro={"DXY_pct": -0.3, "US10Y_pct": -0.2},
@@ -181,7 +181,7 @@ def main() -> int:
     assert setup_blocked is not None
     assert build_trade_plan(
         setup_blocked, _setup_frame(), daily_df=_risk_daily()
-    ) is None, "level directly ahead must abort"
+    ) is not None, "level directly ahead must not abort"
 
     # Telegram renders the daily line without leaking debug text.
     captured: list[str] = []
@@ -192,13 +192,20 @@ def main() -> int:
             symbol="EURUSD=X", direction="long", entry=1.0, sl=0.999,
             tps=[1.01, 1.013, 1.016, 1.02], reasoning="verify",
             tp_rrs=[10, 13, 16, 20], tp_pips=[100, 130, 160, 200],
-            daily_line="BULLISH BIAS | PDH 1.02000 | PDL 0.98000",
+            pattern="Absorption + VWAP Bias",
+            daily_line=(
+                "BULLISH BIAS | PDH 1.02000 | PDL 0.98000"
+                " || Macro Warning: Trading against Daily Bias"
+            ),
             confirmed_after_min=5.0,
         )
     finally:
         tg._post = original_post  # type: ignore[assignment]
     assert captured and "DAILY:" in captured[0]
     assert "BULLISH BIAS" in captured[0]
+    assert "CONFLUENCE:" in captured[0]
+    assert "Absorption + VWAP Bias" in captured[0]
+    assert "Macro Warning: Trading against Daily Bias" in captured[0]
 
     # Pending confirmation carries the daily line into the published signal.
     with tempfile.TemporaryDirectory() as tmp:

@@ -67,7 +67,8 @@ def main() -> int:
     assert ab is not None and ab.direction == "bullish"
 
     setup = scan_symbol("EURUSD=X", df, macro={"DXY_pct": -0.3, "US10Y_pct": -0.2})
-    assert setup is not None, "sweep + absorption + VWAP should produce a setup"
+    assert setup is not None, "absorption + VWAP should produce a setup"
+    assert "Absorption + VWAP Bias" in setup.pattern
     assert setup.vwap < setup.entry
 
     blocked, _ = macro_diverges("EURUSD=X", "long", {"DXY_pct": 0.4})

@@ -12,8 +12,8 @@ used here:
 - Range compression: candle range `< 0.5x` its rolling average.
 - Close location inside the bar decides who won: upper half = demand absorbed
   selling (bullish), lower half = supply absorbed buying (bearish).
-- Confirmation from a prior liquidity sweep, because absorption at a swept
-  level is where institutional inventory actually changes hands.
+- Optional context from a prior liquidity sweep. Absorption at a swept level is
+  stronger, but a missing sweep no longer blocks the signal.
 
 FX feeds often report zero volume. The scanner then uses an inverse-range
 compression proxy and marks the setup as proxy-backed rather than pretending the
@@ -91,9 +91,9 @@ alone is noise. What survives is **location + reaction**:
 - ADR20 caps how far a target can honestly project; a 100-pip ladder has to fit
   inside the remaining daily range.
 
-The live 15m absorption plus VWAP plus sweep remains the trigger. The daily
-layer changes location, confidence, target selection, and the Telegram message.
-It never creates a signal on its own.
+The live 15m absorption plus soft VWAP bias remains the trigger. The daily layer
+changes location, confidence, target selection, and the Telegram message. It
+never creates a signal on its own and no longer blocks one.
 
 ## Sources
 

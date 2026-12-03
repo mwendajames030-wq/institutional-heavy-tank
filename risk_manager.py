@@ -292,20 +292,18 @@ def build_trade_plan(
     remaining_adr = max(adr_val - moved_today, 0.0)
     if remaining_adr < cfg.min_adr_room * adr_val:
         log.info(
-            "%s: %.0f%% of daily ADR already spent - late entry, aborting",
+            "%s: %.0f%% of daily ADR already spent - late-entry warning, not blocking",
             setup.symbol, (1.0 - remaining_adr / adr_val) * 100.0,
         )
-        return None
 
     ctx = setup.daily
     if ctx is not None:
         opp_price, opp_label, opp_dist = ctx.opposing_level(setup.entry, setup.direction)
         if opp_price > 0 and opp_dist < cfg.daily_level_buffer * adr_val:
             log.info(
-                "%s: %s %.5f is only %.0f pips ahead - opposing daily level, aborting",
+                "%s: %s %.5f is only %.0f pips ahead - daily-level warning, not blocking",
                 setup.symbol, opp_label, opp_price, opp_dist / pip,
             )
-            return None
 
     context_level, context_label = _context_target(
         ctx, setup.entry, setup.direction, min_dist, max_dist

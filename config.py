@@ -115,8 +115,8 @@ class ScannerConfig:
     ob_displacement_atr: float = 1.2       # displacement leg for an order block
     sweep_lookback: int = 20               # bars to search for the swept level
     vp_bins: int = 50                      # volume-profile resolution
-    min_confluence: int = 3                # sweep + absorption + VWAP
-    min_confidence: float = 0.55           # abort below this adaptive confidence
+    min_confluence: int = 3                # legacy research threshold; not a signal gate
+    min_confidence: float = 0.55           # legacy adaptive threshold; not a signal gate
     absorption_z: float = 1.5              # volume Z-score trigger
     absorption_range_ratio: float = 0.5    # range must be < 0.5x average
 

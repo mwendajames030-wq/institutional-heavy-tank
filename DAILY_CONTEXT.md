@@ -1,8 +1,8 @@
 # Daily Context Engine
 
-The scanner trigger is still the live 15m absorption, VWAP and liquidity sweep.
-The daily layer is the **map**, not the trigger. It answers four questions before
-the session starts:
+The scanner trigger is the live 15m absorption with a soft VWAP bias. The daily
+layer is the **map**, not the trigger. It answers four questions before the
+session starts:
 
 1. Where did yesterday close inside its own range?
 2. Which prior levels are still unmitigated?
@@ -67,8 +67,8 @@ otherwise neutral.
 
 The scanner does **not** hard-veto a counter-bias intraday setup. It penalises
 the score and confidence, because a PDL sweep can be a valid long even while the
-completed daily candle is bearish. The risk engine separately vetoes a target
-that runs straight into a daily level inside `20%` of ADR.
+completed daily candle is bearish. The risk engine also treats a level directly
+ahead inside `20%` of ADR as a warning, not a veto.
 
 ---
 
@@ -162,8 +162,8 @@ retest confirms, the same line is published and archived.
 - Bias, sweep, gap, level confluence and target selection work.
 - The scanner attaches and scores the context.
 - The risk engine selects `Daily PDH` when it is the first eligible shelf.
-- A level directly ahead vetoes the plan.
-- Telegram renders the daily line.
+- A level directly ahead is a warning, not a veto.
+- Telegram renders the daily line and the macro warning.
 - Pending confirmation carries `daily_line` into the published signal and DB.
 
 ---

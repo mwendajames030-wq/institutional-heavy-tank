@@ -2,7 +2,8 @@
 
 ## Signal lifecycle
 
-1. **Detect** — absorption + sweep + VWAP + macro confluence passes.
+1. **Detect** — absorption plus the soft VWAP bias passes. Sweep, daily bias,
+   daily levels and macro divergence are logged as context, never blockers.
 2. **Stage** — the setup is written to `pending_signals`, not Telegram.
    - `ts_utc`, entry, stop, dynamic 100+ pip TP ladder, derived R multiples,
      features, absorption extreme, and the `daily_line` captured at detection.
@@ -36,8 +37,8 @@ Each block:
 
 - `test_signal=true` — broadcast a format preview and stop; no chain.
 - `manual_scan=true` — one forced scan pass, no persistence, no chain.
-- `forced_live=true` — one forced live block in an isolated concurrency group;
-  persists any pending signal and then resumes the normal chain so the 5-minute
+- `forced_live=true` — one forced live block that cancels the current live block,
+  persists any pending signal, then resumes the normal chain so the 5-minute
   retest can confirm it.
 - `force=true` — bypass kill zones for that block.
 - `chain=false` — run one block and stop; used for maintenance.

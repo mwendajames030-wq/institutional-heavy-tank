@@ -23,8 +23,8 @@ The nearest prior-day / prior-session level from `DailyContext`: PDH, PDL,
 prior POC/VAH/VAL, prior VWAP, prior week/month extreme, or Asia/London/NY
 session extreme. This is closest to how a desk actually marks the next draw on
 liquidity, so it outranks the generic projections. A level directly ahead of the
-trade inside `daily_level_buffer × ADR` (default 20%) vetoes the plan instead of
-being used as a target.
+trade inside `daily_level_buffer × ADR` (default 20%) is logged as a warning
+instead of being used as a target or blocking the plan.
 
 ### 2. Daily structure
 
@@ -49,7 +49,7 @@ mean-reverting to the edge it just left.
 Daily ATR(20) is the average daily true range. The engine measures how much of
 that range is already spent from the current daily open and projects a fraction
 of the **remaining** range. If more than 65% of ADR is already gone, the setup is
-aborted as a late entry.
+flagged as a late entry but is not blocked.
 
 Formula:
 

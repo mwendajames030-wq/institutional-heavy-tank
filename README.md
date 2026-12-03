@@ -1,13 +1,14 @@
 # Institutional Heavy Tank
 
-> AI-driven institutional forex trading system — SMC structure, order-flow
-> microstructure, multi-tier risk, and an LLM/macro veto, routed to Telegram.
+> AI-driven institutional forex trading system — absorption, soft VWAP bias,
+> pending 5-minute confirmation, dynamic risk, and Telegram delivery.
 
-Heavy Tank is a **signal generation and risk engine**, not a blind bot. It scans
-for institutional footprints (liquidity sweeps, market-structure shifts, fair
-value gaps, order blocks), validates them against order-flow and macro
-correlation, sizes every idea to a hard 0.5% risk budget, and pushes a fully
-specified trade plan to Telegram. Live order placement is gated behind
+Heavy Tank is a **signal generation and risk engine**, not a blind bot. Its core
+trigger is institutional absorption with a soft VWAP bias. Liquidity sweeps,
+market structure, fair value gaps, order blocks, daily context and macro
+divergence are logged as supporting or opposing context instead of hard vetoes.
+Every idea is sized to a hard 0.5% risk budget and published after the absorption
+extreme holds for five minutes. Live order placement is gated behind
 `DRY_RUN=false` and an MT5 broker connection.
 
 ---
@@ -27,17 +28,18 @@ specified trade plan to Telegram. Live order placement is gated behind
                  │ order_flow │──────────────────────────────────────────────┤
                  └─────┬──────┘                                              │
                        ▼                                                     ▼
-                 ┌────────────┐   news veto · DXY/US10Y veto · River edge · LLM
-                 │  ai_brain  │──────────────────────────────────────────────┐
-                 └─────┬──────┘                                              │
-                       ▼                                                     │
                  ┌────────────┐   ATR stop · daily level / VA / ADR target   │
                  │risk_manager│   100+ pip TP ladder · 0.5% position sizing    │
                  └─────┬──────┘                                              │
                        ▼                                                     ▼
-                 ┌─────────────────┐   ┌──────────┐   ┌──────────────┐
-                 │ telegram_notifier│──▶│ Telegram │   │ SQLite audit │
-                 └─────────────────┘   └──────────┘   └──────────────┘
+                 ┌──────────────┐  5m retest  ┌─────────────────┐   ┌──────────┐
+                 │ pending_signals│──────────▶│ telegram_notifier│──▶│ Telegram │
+                 └──────────────┘             └─────────────────┘   └──────────┘
+                       │                                                      
+                       ▼                                                      
+                 ┌──────────────┐
+                 │ SQLite audit │
+                 └──────────────┘
 ```
 
 ### Module map
@@ -47,12 +49,12 @@ specified trade plan to Telegram. Live order placement is gated behind
 | `config.py` | Immutable settings from env; kill zones, risk envelope, symbols. |
 | `data_feed.py` | OHLCV with graceful degradation: MT5 → biquote.io → yfinance. |
 | `daily_context.py` | Prior day/week/month levels, POC/VAH/VAL, VWAP, sessions, bias, sweep state, target map. |
-| `scanner.py` | SMC detection + volume profile + daily context + confluence engine → `Setup`. |
+| `scanner.py` | Absorption + soft VWAP bias + context notes → `Setup`. |
 | `order_flow.py` | BVC delta, CVD, divergence, absorption, iceberg heuristic. |
-| `ai_brain.py` | News veto, DXY/US10Y correlation veto, River online edge, optional LLM. |
+| `ai_brain.py` | Optional news/macro/LLM research layer; no longer on the signal path. |
 | `risk_manager.py` | ATR stop, runway, multi-tier TPs, lot sizing → `TradePlan`. |
 | `telegram_notifier.py` | Formatted signal dispatch via Bot API (requests only). |
-| `main.py` | Kill-zone gate → scan → flow → veto → risk → signal → SQLite log. |
+| `main.py` | Kill-zone gate → scan → risk → pending 5m retest → Telegram → SQLite log. |
 
 ---
 
@@ -82,16 +84,17 @@ tight band (a level refilling).
 **Daily map + volume profile.** The last completed daily candle supplies
 PDH/PDL/PDC/PDO, prior-week and prior-month extremes, prior-day POC/VAH/VAL,
 prior VWAP, Asia/London/New York extremes, the opening range, ADR20, candle
-anatomy, bias, and sweep/gap state. See `DAILY_CONTEXT.md`. The 15m absorption,
-VWAP and sweep remain the trigger; the daily layer is location and target
-context.
+anatomy, bias, and sweep/gap state. See `DAILY_CONTEXT.md`. The 15m absorption
+and soft VWAP bias are the trigger; the daily layer is location and target
+context only. If it opposes the trade, Telegram carries a macro warning instead
+of blocking the signal.
 
 **Dynamic targets.** Target priority is prior daily/session level, confirmed
 daily swing, value-area extension, then remaining-ADR projection. Every published
 target is at least 100 pips away, capped at 1.5x daily ADR, and the TP ladder is
 built in price space so its R multiples move with the instrument instead of being
-fixed at 1:2 / 1:3 / 1:4. A level directly ahead inside 20% of ADR vetoes the
-plan.
+fixed at 1:2 / 1:3 / 1:4. A level directly ahead inside 20% of ADR is logged as
+a warning, not treated as a veto.
 
 **Online learning.** [River](https://github.com/online-ml/river) provides
 incremental models (`learn_one` / `predict_proba_one`). The `OnlineEdgeModel`
@@ -104,8 +107,8 @@ most reliable. Outside those windows the tank idles instead of paying spread for
 noise.
 
 **Macro feed.** DXY and US10Y are fetched best-effort (yfinance `DX-Y.NYB`,
-`^TNX`; biquote also serves `DXY`). Only their short-window % change is used, for
-the inverse-correlation veto.
+`^TNX`; biquote also serves `DXY`). Their short-window % change is carried as
+context in the signal narrative; it no longer vetoes a trade.
 
 ---
 

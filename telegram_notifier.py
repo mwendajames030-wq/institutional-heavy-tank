@@ -138,8 +138,16 @@ def send_trade_signal(
             f"\u23F1 <b>CONFIRMED AFTER:</b> <code>{confirmed_after_min:.1f} min</code> "
             "of absorption retest"
         )
+    if pattern:
+        lines.append(f"\U0001F9E9 <b>CONFLUENCE:</b> <i>{_clean(pattern, 100)}</i>")
     if daily_line:
-        lines.append(f"\U0001F4CA <b>DAILY:</b> <i>{_clean(daily_line, 180)}</i>")
+        daily_text, _, warning = daily_line.partition(" || ")
+        if daily_text:
+            lines.append(
+                f"\U0001F4CA <b>DAILY:</b> <i>{_clean(daily_text, 180)}</i>"
+            )
+        if warning:
+            lines.append(f"\u26A0\uFE0F <b>{_clean(warning, 120)}</b>")
 
     lines += [
         "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",

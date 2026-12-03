@@ -5,8 +5,8 @@ The execution loop for the Institutional Heavy Tank.
 
 Pipeline per bar (one pass = one "tick" of the tank):
 
-    Kill Zone?  ->  Fetch OHLCV  ->  Absorption/VWAP Scan  ->  Order Flow  ->  AI Veto
-                ->  Risk Plan   ->  Validate   ->  Telegram Signal  ->  SQLite log
+    Kill Zone?  ->  Fetch OHLCV  ->  Absorption/VWAP Scan
+                ->  Risk Plan   ->  Pending 5m Retest  ->  Telegram Signal  ->  SQLite log
 
 Everything is side-effect-guarded:
     * `DRY_RUN=true` (default) emits signals but never places live orders.
@@ -36,7 +36,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from adaptive import AdaptiveEngine
-from ai_brain import review_setup
 from config import (
     CRYPTO_PRIORITY_ZONE,
     GOLD_KILL_ZONES,
@@ -764,7 +763,7 @@ def in_macro_window(now: datetime | None = None) -> bool:
     return now.minute >= MACRO_WINDOW_START_MIN or now.minute <= MACRO_WINDOW_END_MIN
 
 
-def _institutional_insight(setup, plan, macro: dict[str, float], verdict) -> str:
+def _institutional_insight(setup, plan, macro: dict[str, float]) -> str:
     """Narrative insight anchored to absorption price, VWAP, daily map and target."""
     side = "selling" if setup.direction == "short" else "buying"
     bias = "bearish" if setup.direction == "short" else "bullish"
@@ -776,9 +775,14 @@ def _institutional_insight(setup, plan, macro: dict[str, float], verdict) -> str
             f"Daily bias {setup.daily.bias.upper()} with PDH {setup.daily.pdh:.5f} "
             f"and PDL {setup.daily.pdl:.5f}. Prior POC {setup.daily.prior_poc:.5f}. "
         )
+    sweep = (
+        f"Sweep at {setup.sweep.level:.5f} supported the footprint. "
+        if setup.sweep is not None
+        else "No matching sweep; absorption carried the trigger. "
+    )
     return (
         f"Aggressive {side} absorbed at {setup.absorption.extreme:.5f}. "
-        f"{daily}"
+        f"{daily}{sweep}"
         f"VWAP at {setup.vwap:.5f} confirms {bias} bias. "
         f"Target is {plan.target_label} at {plan.target_price:.5f} "
         f"({plan.target_pips:.0f} pips / {plan.runway_rr:.1f}R). "
@@ -840,12 +844,6 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 continue
 
             flow = analyse_flow(df)
-            verdict = review_setup(setup, flow, macro, engine)
-            if not verdict.approved:
-                log.info("%s: vetoed - %s", symbol, "; ".join(verdict.reasons))
-                store.log_event("info", f"{symbol} veto: {verdict.reasons}")
-                continue
-
             plan = build_trade_plan(
                 setup, df, cfg.risk, cfg.account_balance, daily_df=daily_df
             )
@@ -866,8 +864,12 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 log.info("%s: duplicate %s signal within cooldown", symbol, plan.direction)
                 continue
 
-            reasoning = "; ".join(setup.notes + verdict.reasons)
+            reasoning = "; ".join(setup.notes)
             features = setup_features(setup, flow, macro)
+            daily_line = plan.daily_line
+            if setup.daily_opposed:
+                warning = "Macro Warning: Trading against Daily Bias"
+                daily_line = f"{daily_line} || {warning}" if daily_line else warning
             pending_id = store.log_pending(
                 symbol=plan.symbol,
                 direction=plan.direction,
@@ -879,19 +881,19 @@ def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session
                 lots=plan.lots,
                 risk_pct=plan.risk_pct,
                 score=setup.score,
-                confidence=verdict.confidence,
+                confidence=setup.confidence,
                 reasoning=reasoning,
                 setup_type=setup.pattern,
-                daily_line=plan.daily_line,
+                daily_line=daily_line,
                 features=features,
                 extreme=setup.absorption.extreme,
                 trigger_price=plan.entry,
                 session_label=session,
-                insight=_institutional_insight(setup, plan, macro, verdict),
+                insight=_institutional_insight(setup, plan, macro),
             )
             emitted.append({"id": pending_id, "symbol": symbol, "direction": plan.direction,
                             "entry": plan.entry, "sl": plan.stop_loss,
-                            "score": setup.score, "confidence": verdict.confidence,
+                            "score": setup.score, "confidence": setup.confidence,
                             "status": "PENDING"})
             log.info(
                 "PENDING ABSORPTION %s %s entry=%.5f extreme=%.5f | waiting 5m confirmation",
