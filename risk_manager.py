@@ -561,7 +561,9 @@ def build_trade_plan(
     risk_amount = balance * risk_fraction * vol_mult
     value_per_unit = _value_per_price_unit(setup.symbol, setup.entry)
     raw_lots = risk_amount / (stop_distance * value_per_unit) if stop_distance else 0.0
-    lots = max(round(raw_lots, 2), 0.0)
+    # Broker lot step is 0.01. Floor instead of round so the final risk can
+    # never cross the Kelly / hard cap because of position rounding.
+    lots = max(math.floor(raw_lots * 100.0) / 100.0, 0.0)
     if lots <= 0:
         log.info("%s: sized to %.4f lots - below broker minimum, skipping", setup.symbol, raw_lots)
         return None
