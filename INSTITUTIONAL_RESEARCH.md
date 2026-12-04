@@ -24,9 +24,10 @@ volume is real.
 VWAP is the institutional execution benchmark: it is the average price paid by
 volume, so desks treat it as fair value for the session. Price above session
 VWAP means buyers are in control of the auction; below means sellers are. The
-scanner resets VWAP at the UTC day boundary and refuses longs below VWAP and
-shorts above it. This removes counter-trend absorption entries that look clever
-on a candle but fight the session's cost basis.
+scanner resets VWAP at the UTC day boundary and treats it as a soft bias: aligned
+absorption earns full confidence, opposed absorption is accepted with a
+confidence penalty and a warning. The structural fallback uses H1 VWAP as a
+direction filter, so counter-trend entries still need a clean SMC reaction.
 
 ## 3. Volume Profile: POC / VAH / VAL
 
@@ -92,9 +93,10 @@ alone is noise. What survives is **location + reaction**:
 - ADR20 is context for how much range is left; it no longer caps the target or
   forces a 100-pip ladder.
 
-The live 15m absorption plus soft VWAP bias remains the trigger. The daily layer
-changes location, confidence, target selection, and the Telegram message. It
-never creates a signal on its own and no longer blocks one.
+The live 15m absorption plus soft VWAP bias remains the primary trigger; the
+structural SMC fallback covers clean entries when no absorption prints. The
+daily layer changes location, confidence, target selection, and the Telegram
+message. It never creates a signal on its own and no longer blocks one.
 
 ## Sources
 

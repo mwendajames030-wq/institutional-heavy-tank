@@ -139,7 +139,7 @@ def send_trade_signal(
     if confirmed_after_min is not None:
         lines.append(
             f"\u23F1 <b>CONFIRMED AFTER:</b> <code>{confirmed_after_min:.1f} min</code> "
-            "of absorption retest"
+            "of 5m retest"
         )
     if pattern:
         lines.append(f"\U0001F9E9 <b>CONFLUENCE:</b> <i>{_clean(pattern, 100)}</i>")

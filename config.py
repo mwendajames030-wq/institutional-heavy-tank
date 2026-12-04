@@ -119,7 +119,7 @@ class RiskConfig:
 
 @dataclass(frozen=True)
 class ScannerConfig:
-    swing_lookback: int = 5                # fractal swing window each side
+    swing_lookback: int = 3                # fractal swing window each side
     eq_tolerance_pct: float = 0.1          # equal highs/lows tolerance (% of price)
     fvg_min_atr: float = 0.15              # FVG must exceed this * ATR
     ob_displacement_atr: float = 1.2       # displacement leg for an order block
@@ -129,6 +129,11 @@ class ScannerConfig:
     min_confidence: float = 0.55           # legacy adaptive threshold; not a signal gate
     absorption_z: float = 1.5              # volume Z-score trigger
     absorption_range_ratio: float = 0.5    # range must be < 0.5x average
+    absorption_lookback: int = 12          # closed bars to search for absorption
+    absorption_max_atr: float = 1.5        # entry must stay this close to absorption
+    structure_recent_bars: int = 10        # BOS/CHoCH must be this fresh
+    zone_recent_bars: int = 40             # OB/FVG must be this fresh
+    zone_touch_atr: float = 0.6            # price must be this close to the zone
 
 
 @dataclass(frozen=True)

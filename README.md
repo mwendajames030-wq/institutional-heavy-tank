@@ -1,16 +1,18 @@
 # Institutional Heavy Tank
 
-> AI-driven institutional forex trading system — absorption, soft VWAP bias,
-> pending 5-minute confirmation, dynamic risk, and Telegram delivery.
+> AI-driven institutional forex trading system — absorption, SMC confluence,
+> soft VWAP bias, pending 5-minute confirmation, dynamic risk, and Telegram delivery.
 
-Heavy Tank is a **signal generation and risk engine**, not a blind bot. Its core
-trigger is institutional absorption with a soft VWAP bias. Liquidity sweeps,
-market structure, fair value gaps, order blocks, daily context and macro
-divergence are logged as supporting or opposing context instead of hard vetoes.
-Every idea starts at a 1% bootstrap risk budget, then moves to Quarter Kelly
-after 20 resolved trades. Signals publish only after the absorption extreme
-holds for five minutes. Live order placement is gated behind `DRY_RUN=false`
-and an MT5 broker connection.
+Heavy Tank is a **signal generation and risk engine**, not a blind bot. Its primary
+trigger is institutional absorption with a soft VWAP bias. When no absorption is
+present, a structural SMC trigger takes over: H1 bias, a fresh BOS/CHoCH, an
+OB/FVG reaction, and at least one of a liquidity sweep, CVD divergence or ATR
+expansion. Liquidity sweeps, market structure, fair value gaps, order blocks,
+daily context and macro divergence are logged as supporting or opposing context
+instead of hard vetoes. Every idea starts at a 1% bootstrap risk budget, then
+moves to Quarter Kelly after 20 resolved trades. Signals publish only after the
+trigger extreme holds for five minutes. Live order placement is gated behind
+`DRY_RUN=false` and an MT5 broker connection.
 
 ---
 
@@ -50,7 +52,7 @@ and an MT5 broker connection.
 | `config.py` | Immutable settings from env; kill zones, risk envelope, symbols. |
 | `data_feed.py` | OHLCV with graceful degradation: MT5 → biquote.io → yfinance. |
 | `daily_context.py` | Prior day/week/month levels, POC/VAH/VAL, VWAP, sessions, bias, sweep state, target map. |
-| `scanner.py` | Absorption + soft VWAP bias + context notes → `Setup`. |
+| `scanner.py` | Absorption or SMC confluence trigger + soft VWAP bias + context notes → `Setup`. |
 | `order_flow.py` | BVC delta, CVD, divergence, absorption, iceberg heuristic. |
 | `ai_brain.py` | Optional news/macro/LLM research layer; no longer on the signal path. |
 | `risk_manager.py` | ATR structural stop, liquidity target map, 1% bootstrap → Quarter Kelly sizing → `TradePlan`. |
@@ -83,13 +85,23 @@ divergence reading. Absorption = heavy volume + near-zero net delta + narrow
 body (passive side defending). An iceberg is modelled as repeated absorption in a
 tight band (a level refilling).
 
+The absorption search window is twelve closed M15 bars, not five. A valid
+absorption does not expire just because five candles printed; the scanner only
+rejects it when price has already moved more than `1.5 * ATR(14)` away from the
+absorbing close. VWAP is a soft bias: an opposed VWAP lowers confidence instead
+of vetoing the setup. When no absorption is present, the structural path takes
+over with H1 bias, a fresh BOS/CHoCH, an OB/FVG reaction, and at least one of a
+liquidity sweep, CVD divergence or ATR expansion.
+
 **Daily map + volume profile.** The last completed daily candle supplies
 PDH/PDL/PDC/PDO, prior-week and prior-month extremes, prior-day POC/VAH/VAL,
 prior VWAP, Asia/London/New York extremes, the opening range, ADR20, candle
 anatomy, bias, and sweep/gap state. See `DAILY_CONTEXT.md`. The 15m absorption
-and soft VWAP bias are the trigger; the daily layer is location and target
-context only. If it opposes the trade, Telegram carries a macro warning instead
-of blocking the signal.
+and soft VWAP bias are the primary trigger; the structural SMC path (H1 bias +
+fresh BOS/CHoCH + OB/FVG reaction + confirmation) is the fallback when no
+absorption prints. The daily layer is location and target context only. If it
+opposes the trade, Telegram carries a macro warning instead of blocking the
+signal.
 
 **Liquidity targets.** `target_mapper.py` scans external range liquidity
 (PDH/PDL, PWH/PWL, session highs/lows) and internal range liquidity (swing
@@ -161,7 +173,7 @@ All knobs live in `config.py` and are overridable via `.env`:
 ⚡ JTECH INSTITUTIONAL CONFIRMED ⚡
 EURUSD  •  BUY  •  15m
 🔥 ABSORPTION CONFIRMED AFTER 5M RETEST.
-⏱ CONFIRMED AFTER: 5.0 min of absorption retest
+⏱ CONFIRMED AFTER: 5.0 min of 5m retest
 📊 DAILY: BULLISH BIAS | PDH 1.09200 | PDL 1.07800 | POC 1.08350 | ADR USED 68%
 
 🎯 ENTRY: 1.08420
@@ -189,7 +201,7 @@ EURUSD  •  BUY  •  15m
 - **Six-hour heartbeat.** Telegram receives active scan count, open signals,
   pending confirmations, and the top rejection reasons every six hours.
 - **Structural stops.** The stop sits beyond the recent M15 order block, sweep
-  extreme, or absorption extreme, plus a `1.5 * ATR(14)` buffer. A close back
+  extreme, or trigger extreme, plus a `1.5 * ATR(14)` buffer. A close back
   through the structural anchor invalidates the pending trade.
 - **Hard risk cap.** `validate_plan` rejects anything above
   `max_risk_per_trade` after sizing.

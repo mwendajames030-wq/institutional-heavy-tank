@@ -30,6 +30,7 @@ import pandas as pd
 
 from config import ScannerConfig, settings
 from daily_context import DailyContext
+from order_flow import analyse_flow
 
 log = logging.getLogger("heavy_tank.scanner")
 
@@ -82,6 +83,15 @@ class Absorption:
 
 
 @dataclass
+class HTFBias:
+    bias: str        # "bullish" | "bearish" | "neutral"
+    vwap: float
+    close: float
+    higher_highs: bool
+    lower_lows: bool
+
+
+@dataclass
 class VolumeProfile:
     poc: float
     vah: float
@@ -114,6 +124,22 @@ class Setup:
     confidence: float = 0.0
     daily: DailyContext | None = None
     order_blocks: list[Zone] = field(default_factory=list)
+    trigger_kind: str = "absorption"   # "absorption" | "structural"
+    htf_bias: str = "neutral"
+
+    @property
+    def vwap_soft(self) -> bool:
+        if not self.entry or not self.vwap:
+            return True
+        return abs(self.entry - self.vwap) / self.entry <= 0.001
+
+    @property
+    def vwap_aligned(self) -> bool:
+        if self.vwap_soft:
+            return True
+        if self.direction == "long":
+            return self.entry > self.vwap
+        return self.entry < self.vwap
 
     @property
     def daily_aligned(self) -> bool:
@@ -135,7 +161,7 @@ class Setup:
 
     @property
     def confluence_count(self) -> int:
-        """Absorption + VWAP are the core. Everything else is optional context."""
+        """Core trigger plus optional institutional context."""
         count = 2
         count += 1 if self.sweep is not None else 0
         count += 1 if any(z.kind == "fvg" for z in self.zones) else 0
@@ -143,6 +169,8 @@ class Setup:
         count += 1 if self.vp.position in ("discount", "premium") else 0
         count += 1 if self.daily_aligned else 0
         count += 1 if self.daily_level_hit[0] else 0
+        count += 1 if self.htf_bias == self.bias else 0
+        count += 1 if self.vwap_aligned else 0
         return count
 
     @property
@@ -150,16 +178,35 @@ class Setup:
         prior = 0.45 + 0.12 * self.confluence_count
         if self.daily_opposed:
             prior -= 0.10
-        return max(0.0, min(1.0, prior))
+        if not self.vwap_aligned:
+            prior -= 0.06
+        if self.trigger_kind == "structural":
+            prior -= 0.02
+        return max(0.0, min(0.92, prior))
 
     @property
     def score(self) -> int:
+        if self.trigger_kind == "structural":
+            s = 55
+            s += 10 if self.structure.is_choch else 8
+            s += 8 if any(z.kind == "fvg" for z in self.zones) else 0
+            s += 9 if any(z.kind == "ob" for z in self.zones) else 0
+            s += 6 if self.sweep is not None else 0
+            s += 4 if self.htf_bias == self.bias else 0
+            s += 4 if self.daily_aligned else 0
+            s += 4 if self.vwap_aligned else -6
+            if self.daily_opposed:
+                s -= 6
+            return max(0, min(s, 100))
+
         s = 50
         s += min(15, int(self.absorption.volume_z * 5))
         s += 8 if self.absorption.range_ratio < 0.35 else 4
         s += 10 if self.vp.position in ("discount", "premium") else 0
         s += 8 if any(z.kind == "fvg" for z in self.zones) else 0
         s += 9 if any(z.kind == "ob" for z in self.zones) else 0
+        s += 4 if self.htf_bias == self.bias else 0
+        s += 4 if self.vwap_aligned else -6
         if self.daily_aligned:
             s += 6
         elif self.daily_opposed:
@@ -173,12 +220,8 @@ def setup_features(setup: Setup, flow=None, macro: dict[str, float] | None = Non
     """Numeric-only feature vector shared by the gate and the learning loop."""
     macro = macro or {}
     vwap_dist = (setup.entry - setup.vwap) / setup.entry if setup.entry else 0.0
-    vwap_soft = abs(vwap_dist) <= 0.001
-    vwap_aligned = (
-        vwap_soft
-        or (setup.direction == "long" and setup.entry > setup.vwap)
-        or (setup.direction == "short" and setup.entry < setup.vwap)
-    )
+    vwap_soft = setup.vwap_soft
+    vwap_aligned = setup.vwap_aligned
     features = {
         "score": setup.score / 100.0,
         "confluence": float(setup.confluence_count),
@@ -197,6 +240,8 @@ def setup_features(setup: Setup, flow=None, macro: dict[str, float] | None = Non
         "dxy_pct": float(macro.get("DXY_pct", 0.0)),
         "us10y_pct": float(macro.get("US10Y_pct", 0.0)),
         "direction_long": 1.0 if setup.direction == "long" else 0.0,
+        "trigger_structural": 1.0 if setup.trigger_kind == "structural" else 0.0,
+        "htf_aligned": 1.0 if setup.htf_bias == setup.bias else 0.0,
     }
     if setup.daily is not None:
         features.update(setup.daily.as_features(setup.direction))
@@ -389,14 +434,21 @@ def detect_sweeps(df: pd.DataFrame, swings: list[Swing]) -> list[Sweep]:
 # --------------------------------------------------------------------------- #
 #  Absorption: the primary institutional trigger
 # --------------------------------------------------------------------------- #
-def detect_absorption(df: pd.DataFrame, lookback: int = 5) -> Absorption | None:
+def detect_absorption(df: pd.DataFrame, lookback: int | None = None) -> Absorption | None:
     """
     High volume absorbed into a tight range = passive limit orders eating
     aggressive flow. Volume Z-score is measured against the prior 20 bars so the
     current candle cannot inflate its own baseline.
+
+    The search window is wider than the old five-bar window. A valid absorption
+    does not stop being valid simply because five candles printed; the entry
+    guard in `scan_symbol` rejects it only when price has already run away.
     """
     if len(df) < 25:
         return None
+
+    lookback = int(lookback or settings.scanner.absorption_lookback)
+    lookback = max(1, lookback)
 
     vol, proxy = _effective_volume(df)
     mean = vol.rolling(20, min_periods=10).mean().shift(1)
@@ -580,108 +632,216 @@ def detect_judas(df: pd.DataFrame, sweep: Sweep, bias: str) -> bool:
     return float(bar["low"]) < asian_low and float(bar["close"]) > asian_low
 
 
-def scan_symbol(
+# --------------------------------------------------------------------------- #
+#  Higher-timeframe bias and structural confluence
+# --------------------------------------------------------------------------- #
+def _resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
+    agg = {
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+        "volume": "sum",
+    }
+    out = df.resample(rule).agg(agg)
+    return out.dropna(subset=["open", "close"])
+
+
+def detect_htf_bias(df: pd.DataFrame) -> HTFBias:
+    """H1 bias from completed candles: close vs H1 VWAP + HH/LL structure.
+
+    The live trigger stays on M15, but direction comes from the higher timeframe.
+    A neutral H1 bias blocks the structural path; absorption can still fire on
+    its own because absorption is the primary institutional trigger.
+    """
+    if df is None or len(df) < 20:
+        return HTFBias("neutral", 0.0, 0.0, False, False)
+    try:
+        h1 = _resample_ohlcv(df, "1h")
+    except (TypeError, ValueError):
+        return HTFBias("neutral", 0.0, 0.0, False, False)
+    if len(h1) < 8:
+        return HTFBias("neutral", 0.0, 0.0, False, False)
+
+    completed = h1.iloc[:-1] if len(h1) > 8 else h1
+    vwap_series = session_vwap(completed)
+    vwap = float(vwap_series.iloc[-1]) if len(vwap_series) else 0.0
+    close = float(completed["close"].iloc[-1])
+    swings = find_swings(completed, 2)
+    highs = [s.price for s in swings if s.kind == "high"]
+    lows = [s.price for s in swings if s.kind == "low"]
+    higher_highs = len(highs) >= 2 and highs[-1] > highs[-2]
+    lower_lows = len(lows) >= 2 and lows[-1] < lows[-2]
+
+    bias = "neutral"
+    if vwap > 0 and close > vwap and higher_highs:
+        bias = "bullish"
+    elif vwap > 0 and close < vwap and lower_lows:
+        bias = "bearish"
+    return HTFBias(bias, vwap, close, higher_highs, lower_lows)
+
+
+def _zone_distance(entry: float, zone: Zone) -> float:
+    if zone.bottom <= entry <= zone.top:
+        return 0.0
+    return min(abs(entry - zone.top), abs(entry - zone.bottom))
+
+
+def detect_structural_setup(
     symbol: str,
     df: pd.DataFrame,
-    engine=None,
+    atr_series: pd.Series,
+    swings: list[Swing],
+    breaks: list[StructureBreak],
+    fvgs: list[Zone],
+    obs: list[Zone],
+    sweeps: list[Sweep],
+    vp: VolumeProfile,
+    vwap: float,
+    htf: HTFBias,
     macro: dict[str, float] | None = None,
     daily: DailyContext | None = None,
+    flow=None,
 ) -> Setup | None:
-    """
-    Institutional detection pass.
+    """SMC continuation trigger used when absorption is absent.
 
-    Trigger order: absorption -> soft VWAP bias. Sweep, daily context and macro
-    divergence are logged as supporting or opposing context, never blockers.
-    No moving-average crossover exists in this path.
+    This is the same institutional logic the standalone SMC scanners use:
+    H1 bias -> recent BOS/CHoCH -> price reacting at a fresh OB/FVG -> optional
+    liquidity sweep, CVD divergence and ATR expansion. It is not a moving-average
+    crossover and it does not replace absorption; it widens the scanner so a
+    clean structural entry is not invisible just because no absorption printed.
     """
-    if df is None or len(df) < 50:
+    cfg = settings.scanner
+    if htf.bias == "neutral" or df is None or len(df) < 50:
         return None
 
-    cfg: ScannerConfig = settings.scanner
-    atr_series = atr(df, settings.risk.atr_period)
-    swings = find_swings(df, cfg.swing_lookback)
-
-    absorption = detect_absorption(df)
-    if absorption is None:
-        return None
-
-    vwap_series = session_vwap(df)
-    vwap = float(vwap_series.iloc[-1])
+    bias = htf.bias
+    direction = "long" if bias == "bullish" else "short"
     entry = float(df["close"].iloc[-1])
-    long = absorption.direction == "bullish"
-    vwap_dist_pct = abs(entry - vwap) / entry if entry else 0.0
-    vwap_soft = vwap_dist_pct <= 0.001
-
-    if long and entry <= vwap and not vwap_soft:
-        log.info("%s: absorption bullish but price below VWAP - abort", symbol)
-        return None
-    if not long and entry >= vwap and not vwap_soft:
-        log.info("%s: absorption bearish but price above VWAP - abort", symbol)
+    atr_val = float(atr_series.iloc[-1])
+    if not np.isfinite(atr_val) or atr_val <= 0:
         return None
 
-    diverges, why = macro_diverges(symbol, "long" if long else "short", macro)
-    if diverges:
-        log.info("%s: macro divergence (soft context) - %s", symbol, why)
-
-    sweeps = detect_sweeps(df, swings) if swings else []
-    matches = [
-        s for s in sweeps
-        if s.direction == absorption.direction
-        and 0 <= absorption.index - s.index <= cfg.sweep_lookback
+    last = len(df) - 1
+    recent_start = max(0, last - cfg.structure_recent_bars)
+    recent_breaks = [
+        b for b in breaks
+        if b.index >= recent_start and b.direction == bias
     ]
-    if matches:
-        sweep = matches[-1]
-    else:
-        sweep = None
-        log.info("%s: absorption without matching sweep - sweep logged as absent, not blocking", symbol)
 
-    breaks = detect_structure(df, swings) if swings else []
-    fvgs = detect_fvgs(df, atr_series)
-    obs = detect_order_blocks(df, breaks, atr_series)
-    vp = volume_profile(df)
-    if vp is None:
+    zone_start = max(0, last - cfg.zone_recent_bars)
+    candidates = [
+        z for z in (*fvgs, *obs)
+        if not z.mitigated
+        and z.direction == bias
+        and z.formed_at >= zone_start
+    ]
+    if not candidates:
         return None
 
-    structure = next(
+    touches = [
+        z for z in candidates
+        if _zone_distance(entry, z) <= cfg.zone_touch_atr * atr_val
+    ]
+    if not touches:
+        return None
+    touches.sort(key=lambda z: (_zone_distance(entry, z), 0 if z.kind == "ob" else 1))
+    zone = touches[0]
+
+    sweep = next(
         (
-            b for b in reversed(breaks)
-            if b.direction == absorption.direction
-            and 0 <= absorption.index - b.index <= 30
+            s for s in reversed(sweeps)
+            if s.direction == bias and 0 <= last - s.index <= cfg.sweep_lookback
         ),
         None,
-    ) or _synthetic_structure(df, absorption)
+    )
+    flow = flow or analyse_flow(df)
+    flow_div = bool(flow is not None and getattr(flow, "divergence", None) == bias)
+    atr_avg = float(atr_series.tail(20).mean())
+    expansion = bool(atr_avg > 0 and atr_val > atr_avg * 1.15)
+    vwap_dist_pct = abs(entry - vwap) / entry if entry else 0.0
+    vwap_soft = vwap_dist_pct <= 0.001
+    vwap_aligned = (
+        vwap_soft
+        or (direction == "long" and entry > vwap)
+        or (direction == "short" and entry < vwap)
+    )
 
-    bias = absorption.direction
-    direction = "long" if long else "short"
-    region_lo, region_hi = sorted((vp.val, vp.vah))
-    relevant_zones = [
-        z for z in (*fvgs, *obs)
-        if not z.mitigated and z.direction == bias
-        and z.top >= region_lo and z.bottom <= region_hi
-    ]
+    # A fresh zone touch is the entry. Directional confirmation can come from a
+    # break, a sweep, CVD divergence or an expansion leg; requiring every one of
+    # them at once is what made the old scanner blind.
+    confirmations: list[str] = []
+    if recent_breaks:
+        confirmations.append("BOS/CHoCH")
+    if sweep is not None:
+        confirmations.append("liquidity sweep")
+    if flow_div:
+        confirmations.append("CVD divergence")
+    if expansion:
+        confirmations.append("ATR expansion")
+    if not confirmations:
+        return None
+
+    has_ob = any(z.kind == "ob" for z in candidates)
+    has_fvg = any(z.kind == "fvg" for z in candidates)
+    structure = (
+        recent_breaks[-1]
+        if recent_breaks
+        else StructureBreak(
+            zone.formed_at,
+            bias,
+            float(zone.bottom if bias == "bullish" else zone.top),
+            False,
+        )
+    )
+    levels = [zone.bottom if bias == "bullish" else zone.top]
+    if sweep is not None:
+        levels.append(float(sweep.extreme))
+    extreme = min(levels) if bias == "bullish" else max(levels)
+
+    absorption = Absorption(
+        index=structure.index,
+        direction=bias,
+        price=entry,
+        extreme=float(extreme),
+        volume_z=0.0,
+        range_ratio=1.0,
+        proxy=True,
+    )
 
     notes = [
-        (
-            f"{'Sell' if long else 'Buy'}-side liquidity swept at {sweep.level:.5f}"
-            if sweep is not None
-            else "No matching liquidity sweep - absorption-only trigger"
-        ),
-        f"Absorption volume Z={absorption.volume_z:.2f}, range {absorption.range_ratio:.2f}x average"
-        + (" (feed-volume proxy)" if absorption.proxy else ""),
-        (
-            f"VWAP {vwap:.5f} within 0.10% - soft bias allows {direction}"
-            if vwap_soft
-            else f"VWAP {vwap:.5f} aligned with {direction} bias"
-        ),
-        f"Intraday value area POC {vp.poc:.5f} ({vp.position})",
+        f"H1 bias {bias.upper()} | close {htf.close:.5f} vs H1 VWAP {htf.vwap:.5f}",
+        f"Price reacting at {zone.kind.upper()} {zone.bottom:.5f}-{zone.top:.5f}",
+        f"Directional confirmation: {', '.join(confirmations)}",
     ]
+    if recent_breaks:
+        notes.append(
+            f"Recent {'CHoCH' if structure.is_choch else 'BOS'} "
+            f"{bias} at {structure.level:.5f}"
+        )
+    if sweep is not None:
+        notes.append(
+            f"{'Sell' if direction == 'long' else 'Buy'}-side liquidity swept "
+            f"at {sweep.level:.5f}"
+        )
+    if flow_div:
+        notes.append("CVD divergence confirms the reversal leg")
+    if expansion:
+        notes.append("ATR expansion confirms displacement")
+    notes.append(
+        f"VWAP {vwap:.5f} within 0.10% - soft bias allows {direction}"
+        if vwap_soft
+        else (
+            f"VWAP {vwap:.5f} aligned with {direction} bias"
+            if vwap_aligned
+            else f"VWAP {vwap:.5f} opposed - soft bias, lower confidence"
+        )
+    )
+    notes.append(f"Intraday value area POC {vp.poc:.5f} ({vp.position})")
+
+    diverges, why = macro_diverges(symbol, direction, macro)
     if diverges:
         notes.append(f"Macro divergence (soft): {why}")
-    if relevant_zones:
-        notes.append(
-            f"{sum(z.kind == 'fvg' for z in relevant_zones)} FVG / "
-            f"{sum(z.kind == 'ob' for z in relevant_zones)} OB in confluence"
-        )
     if daily is not None:
         context_note = (
             f"Daily bias {daily.bias.upper()} | PDH {daily.pdh:.5f} "
@@ -692,16 +852,20 @@ def scan_symbol(
         notes.append(context_note)
         if daily.daily_trend != "neutral":
             notes.append(f"Daily structure {daily.daily_trend}")
-        if daily.sweep_state not in {"inside prior range", "none", ""}:
-            notes.append(daily.sweep_state)
         if daily.bias != "neutral" and daily.bias != bias:
-            notes.append(
-                "Daily bias opposes setup - warning only, not blocking"
-            )
+            notes.append("Daily bias opposes setup - warning only, not blocking")
 
-    core_label = "Absorption + VWAP Bias"
+    pattern = "SMC Confluence + " + zone.kind.upper() + " Reaction"
+    if has_ob and has_fvg:
+        pattern += " + OB/FVG"
+    if recent_breaks:
+        pattern += " + BOS/CHoCH"
     if sweep is not None:
-        core_label += " + Liquidity Sweep"
+        pattern += " + Liquidity Sweep"
+    if flow_div:
+        pattern += " + CVD Divergence"
+    if expansion:
+        pattern += " + ATR Expansion"
 
     setup = Setup(
         symbol=symbol,
@@ -713,31 +877,247 @@ def scan_symbol(
         structure=structure,
         vp=vp,
         vwap=vwap,
-        zones=relevant_zones,
+        zones=[zone] + [z for z in candidates if z is not zone],
         notes=notes,
-        pattern=core_label,
+        pattern=pattern,
         daily=daily,
         order_blocks=obs,
+        trigger_kind="structural",
+        htf_bias=bias,
     )
 
-    if daily is not None and daily.bias != "neutral" and daily.bias != bias:
-        log.info(
-            "%s: setup is against daily bias %s - warning only",
-            symbol, daily.bias.upper(),
-        )
-
     if sweep is not None and detect_judas(df, sweep, bias):
-        setup.pattern = "JUDAS SWING + Absorption + VWAP Bias"
+        setup.pattern = "JUDAS SWING + " + setup.pattern
         setup.notes[0] = (
             f"JUDAS SWING - London swept Asian "
             f"{'high' if bias == 'bearish' else 'low'} at {sweep.level:.5f}"
         )
 
-    if engine is not None:
-        setup.confidence = engine.confidence(setup_features(setup), setup.prior_confidence)
-    else:
-        setup.confidence = setup.prior_confidence
+    if daily is not None and daily.bias != "neutral" and daily.bias != bias:
+        log.info(
+            "%s: structural setup is against daily bias %s - warning only",
+            symbol, daily.bias.upper(),
+        )
 
+    return setup
+
+
+def scan_symbol(
+    symbol: str,
+    df: pd.DataFrame,
+    engine=None,
+    macro: dict[str, float] | None = None,
+    daily: DailyContext | None = None,
+) -> Setup | None:
+    """
+    Institutional detection pass.
+
+    Trigger order:
+
+        1. ABSORPTION  - high volume into a tight range, still near current price.
+        2. STRUCTURAL  - H1 bias + fresh BOS/CHoCH + OB/FVG reaction, used when
+                         no absorption is present.
+
+    VWAP is a soft bias, not a hard gate. Liquidity sweeps, daily context and
+    macro divergence are context. No moving-average crossover exists in either
+    path.
+    """
+    if df is None or len(df) < 50:
+        return None
+
+    cfg: ScannerConfig = settings.scanner
+    atr_series = atr(df, settings.risk.atr_period)
+    atr_val = float(atr_series.iloc[-1])
+    swings = find_swings(df, cfg.swing_lookback)
+    breaks = detect_structure(df, swings) if swings else []
+    fvgs = detect_fvgs(df, atr_series)
+    obs = detect_order_blocks(df, breaks, atr_series)
+    sweeps = detect_sweeps(df, swings) if swings else []
+    vp = volume_profile(df)
+    if vp is None:
+        return None
+
+    vwap_series = session_vwap(df)
+    vwap = float(vwap_series.iloc[-1])
+    entry = float(df["close"].iloc[-1])
+    htf = detect_htf_bias(df)
+    flow = analyse_flow(df)
+
+    absorption = detect_absorption(df)
+    if absorption is not None:
+        distance_atr = abs(entry - absorption.price) / max(atr_val, 1e-9)
+        if distance_atr > cfg.absorption_max_atr:
+            log.info(
+                "%s: absorption %.2f ATR from entry - too stale, checking structure",
+                symbol, distance_atr,
+            )
+            absorption = None
+
+    if absorption is not None:
+        long = absorption.direction == "bullish"
+        bias = absorption.direction
+        direction = "long" if long else "short"
+        vwap_dist_pct = abs(entry - vwap) / entry if entry else 0.0
+        vwap_soft = vwap_dist_pct <= 0.001
+        vwap_aligned = (
+            vwap_soft
+            or (long and entry > vwap)
+            or (not long and entry < vwap)
+        )
+        if not vwap_aligned:
+            log.info(
+                "%s: absorption %s but VWAP %.5f opposed - soft bias, lower confidence",
+                symbol, bias, vwap,
+            )
+
+        diverges, why = macro_diverges(symbol, direction, macro)
+        if diverges:
+            log.info("%s: macro divergence (soft context) - %s", symbol, why)
+
+        matches = [
+            s for s in sweeps
+            if s.direction == absorption.direction
+            and 0 <= absorption.index - s.index <= cfg.sweep_lookback
+        ]
+        if matches:
+            sweep = matches[-1]
+        else:
+            sweep = None
+            log.info(
+                "%s: absorption without matching sweep - sweep logged as absent, not blocking",
+                symbol,
+            )
+
+        structure = next(
+            (
+                b for b in reversed(breaks)
+                if b.direction == absorption.direction
+                and 0 <= absorption.index - b.index <= 30
+            ),
+            None,
+        ) or _synthetic_structure(df, absorption)
+
+        region_lo, region_hi = sorted((vp.val, vp.vah))
+        relevant_zones = [
+            z for z in (*fvgs, *obs)
+            if not z.mitigated and z.direction == bias
+            and z.top >= region_lo and z.bottom <= region_hi
+        ]
+
+        notes = [
+            (
+                f"{'Sell' if long else 'Buy'}-side liquidity swept at {sweep.level:.5f}"
+                if sweep is not None
+                else "No matching liquidity sweep - absorption-only trigger"
+            ),
+            f"Absorption volume Z={absorption.volume_z:.2f}, range {absorption.range_ratio:.2f}x average"
+            + (" (feed-volume proxy)" if absorption.proxy else ""),
+            (
+                f"VWAP {vwap:.5f} within 0.10% - soft bias allows {direction}"
+                if vwap_soft
+                else (
+                    f"VWAP {vwap:.5f} aligned with {direction} bias"
+                    if vwap_aligned
+                    else f"VWAP {vwap:.5f} opposed - soft bias, lower confidence"
+                )
+            ),
+            f"Intraday value area POC {vp.poc:.5f} ({vp.position})",
+        ]
+        if diverges:
+            notes.append(f"Macro divergence (soft): {why}")
+        if relevant_zones:
+            notes.append(
+                f"{sum(z.kind == 'fvg' for z in relevant_zones)} FVG / "
+                f"{sum(z.kind == 'ob' for z in relevant_zones)} OB in confluence"
+            )
+        if htf.bias != "neutral":
+            notes.append(
+                f"H1 bias {htf.bias.upper()} | close {htf.close:.5f} "
+                f"vs H1 VWAP {htf.vwap:.5f}"
+            )
+        if daily is not None:
+            context_note = (
+                f"Daily bias {daily.bias.upper()} | PDH {daily.pdh:.5f} "
+                f"PDL {daily.pdl:.5f}"
+            )
+            if daily.prior_poc > 0:
+                context_note += f" | prior POC {daily.prior_poc:.5f}"
+            notes.append(context_note)
+            if daily.daily_trend != "neutral":
+                notes.append(f"Daily structure {daily.daily_trend}")
+            if daily.sweep_state not in {"inside prior range", "none", ""}:
+                notes.append(daily.sweep_state)
+            if daily.bias != "neutral" and daily.bias != bias:
+                notes.append(
+                    "Daily bias opposes setup - warning only, not blocking"
+                )
+
+        core_label = "Absorption + VWAP Bias"
+        if sweep is not None:
+            core_label += " + Liquidity Sweep"
+
+        setup = Setup(
+            symbol=symbol,
+            direction=direction,
+            bias=bias,
+            entry=entry,
+            sweep=sweep,
+            absorption=absorption,
+            structure=structure,
+            vp=vp,
+            vwap=vwap,
+            zones=relevant_zones,
+            notes=notes,
+            pattern=core_label,
+            daily=daily,
+            order_blocks=obs,
+            trigger_kind="absorption",
+            htf_bias=htf.bias,
+        )
+
+        if daily is not None and daily.bias != "neutral" and daily.bias != bias:
+            log.info(
+                "%s: setup is against daily bias %s - warning only",
+                symbol, daily.bias.upper(),
+            )
+
+        if sweep is not None and detect_judas(df, sweep, bias):
+            setup.pattern = "JUDAS SWING + Absorption + VWAP Bias"
+            setup.notes[0] = (
+                f"JUDAS SWING - London swept Asian "
+                f"{'high' if bias == 'bearish' else 'low'} at {sweep.level:.5f}"
+            )
+
+        if engine is not None:
+            setup.confidence = engine.confidence(
+                setup_features(setup, flow, macro), setup.prior_confidence
+            )
+        else:
+            setup.confidence = setup.prior_confidence
+        return setup
+
+    setup = detect_structural_setup(
+        symbol,
+        df,
+        atr_series,
+        swings,
+        breaks,
+        fvgs,
+        obs,
+        sweeps,
+        vp,
+        vwap,
+        htf,
+        macro=macro,
+        daily=daily,
+        flow=flow,
+    )
+    if setup is not None and engine is not None:
+        setup.confidence = engine.confidence(
+            setup_features(setup, flow, macro), setup.prior_confidence
+        )
+    elif setup is not None:
+        setup.confidence = setup.prior_confidence
     return setup
 
 
@@ -751,8 +1131,9 @@ def scan_for_absorption(
     """Explicit continuous-scan entry point used by the live loop.
 
     The scan is deliberately independent from the pending confirmation queue.
-    Every pass calls this on fresh OHLCV, whether or not older absorptions are
-    still waiting for their five-minute retest.
+    Every pass calls this on fresh OHLCV, whether or not older setups are still
+    waiting for their five-minute retest. The function now returns either an
+    absorption setup or a structural SMC confluence setup.
     """
     return scan_symbol(
         symbol, df, engine=engine, macro=macro, daily=daily

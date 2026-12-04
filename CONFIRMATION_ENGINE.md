@@ -12,22 +12,26 @@ Every pass runs two independent stages, in this order:
 
 Inside the scan:
 
-1. **Detect** — absorption plus the soft VWAP bias passes. Sweep, daily bias,
-   daily levels and macro divergence are logged as context, never blockers.
+1. **Detect** — the primary path is absorption plus the soft VWAP bias. When no
+   absorption is present, the structural path uses H1 bias + a fresh BOS/CHoCH +
+   an OB/FVG reaction + at least one of a liquidity sweep, CVD divergence or ATR
+   expansion. Sweep, daily bias, daily levels and macro divergence are logged as
+   context, never blockers.
 2. **Stage** — an eligible setup is written to `pending_signals`, not Telegram.
    New hits append to the queue and stack alongside older pending rows.
    - `ts_utc`, entry, stop, the 1–3 liquidity-mapped TPs with pool labels and
-     derived R multiples, features, absorption extreme, and the `daily_line`
+     derived R multiples, features, trigger extreme, and the `daily_line`
      captured at detection.
 3. **Retest** — every live block checks pending rows after 5 minutes.
-   - Long: any 15m low at or below the absorption low before confirmation = fakeout.
-   - Short: any 15m high at or above the absorption high before confirmation = fakeout.
+   - Long: any 15m low at or below the trigger low before confirmation = fakeout.
+   - Short: any 15m high at or above the trigger high before confirmation = fakeout.
    - Structural invalidation: a 15m close back through the stored order-block /
      sweep anchor discards the row even if the wick never tagged the buffered stop.
 4. **Confirm** — retest held for 5+ minutes: publish the JTECH confirmed message,
    insert an `OPEN` row in `signals`, mark the pending row `CONFIRMED`.
-5. **Fakeout** — extreme or structural anchor breached: mark `DISCARDED`, record
-   a `fakeout` outcome at `-0.5R`, and feed the features to the adaptive engine.
+5. **Fakeout** — trigger extreme or structural anchor breached: mark `DISCARDED`,
+   record a `fakeout` outcome at `-0.5R`, and feed the features to the adaptive
+   engine.
 6. **Grade** — confirmed signals are scored with partial fills: TP1 books 50%
    and moves the runner to breakeven; after TP2 the runner trails the most recent
    M15 swing; a single-pool plan trails from the start. A stop before TP1 records
@@ -43,7 +47,7 @@ watchdog if the chain ever breaks.
 
 Each block:
 - scans the basket in rotating groups of eight every five seconds,
-- checks pending absorptions on every group,
+- checks pending setups on every group,
 - commits `heavy_tank.db` and `adaptive_engine.pkl` to `main` before the next
   block starts.
 

@@ -325,7 +325,7 @@ def _structural_stop(
         kind = "liquidity_sweep"
         invalidation = float(setup.sweep.extreme)
     else:
-        kind = "absorption"
+        kind = "absorption" if getattr(setup, "trigger_kind", "absorption") == "absorption" else "structure"
         invalidation = float(setup.absorption.extreme)
 
     anchor = min(levels) if long else max(levels)

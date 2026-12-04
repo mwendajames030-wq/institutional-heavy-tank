@@ -87,15 +87,15 @@ The stop is never a fixed pip distance.
 1. Pick the most recent unmitigated M15 order block in the setup direction.
    - Long: bullish OB with `bottom < entry`.
    - Short: bearish OB with `top > entry`.
-2. Take the protective extreme of the order block, liquidity sweep, and
-   absorption candle.
+2. Take the protective extreme of the order block, liquidity sweep, and the
+   trigger extreme (absorption candle or structural zone boundary).
    - Long: lowest level.
    - Short: highest level.
 3. Add `1.5 * ATR(14)` beyond the structure.
 
 ```
-stop_long  = min(OB_bottom, sweep_low, absorption_low)  - 1.5 * ATR
-stop_short = max(OB_top,    sweep_high, absorption_high) + 1.5 * ATR
+stop_long  = min(OB_bottom, sweep_low, trigger_low)  - 1.5 * ATR
+stop_short = max(OB_top,    sweep_high, trigger_high) + 1.5 * ATR
 ```
 
 The order-block boundary is stored as the invalidation level. A 15m close back

@@ -1,8 +1,8 @@
 # Daily Context Engine
 
-The scanner trigger is the live 15m absorption with a soft VWAP bias. The daily
-layer is the **map**, not the trigger. It answers four questions before the
-session starts:
+The scanner trigger is the live 15m absorption with a soft VWAP bias, with a
+structural SMC fallback when no absorption prints. The daily layer is the
+**map**, not the trigger. It answers four questions before the session starts:
 
 1. Where did yesterday close inside its own range?
 2. Which prior levels are still unmitigated?
@@ -147,7 +147,7 @@ retest confirms, the same line is published and archived.
 - Use only daily bars strictly before the newest intraday date.
 - No future swing, no current-day high/low in the prior-day profile.
 - The live sweep state may use today's completed bars, but confirmation still
-  comes from the 5-minute absorption retest.
+  comes from the 5-minute retest.
 
 ---
 

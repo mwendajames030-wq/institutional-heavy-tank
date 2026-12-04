@@ -694,10 +694,11 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
             structure_breached = bool((closes > invalidation + 1e-12).any())
 
     if breached or structure_breached:
+        trigger_label = "absorption" if "Absorption" in (row["setup_type"] or "") else "structure"
         if structure_breached and not breached:
             reason = f"close beyond structural anchor {invalidation:.5f}"
         else:
-            reason = f"absorption extreme {extreme:.5f} breached"
+            reason = f"{trigger_label} extreme {extreme:.5f} breached"
         try:
             engine.update(
                 features,
@@ -735,6 +736,12 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
         return "discarded"
 
     entry = float(row["entry"])
+    setup_type = row["setup_type"] or ""
+    hook = (
+        None
+        if "Absorption" in setup_type
+        else "\U0001F525 INSTITUTIONAL CONFLUENCE CONFIRMED AFTER 5M RETEST."
+    )
     send_trade_signal(
         symbol=row["symbol"],
         direction=row["direction"],
@@ -750,6 +757,7 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
         score=int(row["score"]),
         timeframe=row["timeframe"],
         macro_insight=row["insight"],
+        hook=hook,
         pattern=row["setup_type"],
         session_label=row["session_label"],
         daily_line=row["daily_line"],
@@ -786,7 +794,7 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
 
 
 def process_pending_signals(store: Store, engine: AdaptiveEngine, cfg: Settings) -> list[dict]:
-    """Check every pending absorption, regardless of the session gate."""
+    """Check every pending setup, regardless of the session gate."""
     confirmed: list[dict] = []
     pending = store.pending_all()
     log.info("PENDING CHECK | %d pending", len(pending))
@@ -871,7 +879,7 @@ def in_macro_window(now: datetime | None = None) -> bool:
 
 
 def _institutional_insight(setup, plan, macro: dict[str, float]) -> str:
-    """Narrative insight anchored to absorption price, VWAP, daily map and target."""
+    """Narrative insight anchored to the trigger, VWAP, daily map and target."""
     side = "selling" if setup.direction == "short" else "buying"
     bias = "bearish" if setup.direction == "short" else "bullish"
     dxy = float(macro.get("DXY_pct", 0.0))
@@ -882,6 +890,40 @@ def _institutional_insight(setup, plan, macro: dict[str, float]) -> str:
             f"Daily bias {setup.daily.bias.upper()} with PDH {setup.daily.pdh:.5f} "
             f"and PDL {setup.daily.pdl:.5f}. Prior POC {setup.daily.prior_poc:.5f}. "
         )
+    target = (
+        f"TP1 is {plan.take_profits[0].label} at {plan.take_profits[0].price:.5f}; "
+        f"final pool is {plan.target_label} at {plan.target_price:.5f} "
+        f"({plan.target_pips:.0f} pips / {plan.runway_rr:.1f}R). "
+        f"Daily ADR {plan.adr_pips:.0f} pips. "
+        f"DXY {dxy:+.2f}% | US10Y {yld:+.2f}%."
+    )
+    vwap_text = (
+        f"VWAP at {setup.vwap:.5f} confirms {bias} bias. "
+        if setup.vwap_aligned
+        else f"VWAP at {setup.vwap:.5f} opposed - soft bias accepted. "
+    )
+
+    if getattr(setup, "trigger_kind", "absorption") == "structural":
+        zone = setup.zones[0] if setup.zones else None
+        zone_text = (
+            f"{zone.kind.upper()} {zone.bottom:.5f}-{zone.top:.5f}"
+            if zone is not None
+            else "fresh order flow"
+        )
+        sweep = (
+            f"Liquidity swept at {setup.sweep.level:.5f}. "
+            if setup.sweep is not None
+            else "No matching sweep; structure carried the trigger. "
+        )
+        return (
+            f"H1 bias {setup.htf_bias.upper()} with price {setup.entry:.5f}. "
+            f"{daily}"
+            f"Structure anchor at {setup.structure.level:.5f}; price reacting at "
+            f"{zone_text}. {sweep}"
+            f"{vwap_text}"
+            f"{target}"
+        )
+
     sweep = (
         f"Sweep at {setup.sweep.level:.5f} supported the footprint. "
         if setup.sweep is not None
@@ -890,12 +932,8 @@ def _institutional_insight(setup, plan, macro: dict[str, float]) -> str:
     return (
         f"Aggressive {side} absorbed at {setup.absorption.extreme:.5f}. "
         f"{daily}{sweep}"
-        f"VWAP at {setup.vwap:.5f} confirms {bias} bias. "
-        f"TP1 is {plan.take_profits[0].label} at {plan.take_profits[0].price:.5f}; "
-        f"final pool is {plan.target_label} at {plan.target_price:.5f} "
-        f"({plan.target_pips:.0f} pips / {plan.runway_rr:.1f}R). "
-        f"Daily ADR {plan.adr_pips:.0f} pips. "
-        f"DXY {dxy:+.2f}% | US10Y {yld:+.2f}%."
+        f"{vwap_text}"
+        f"{target}"
     )
 
 
@@ -915,7 +953,7 @@ def scan_for_new_setups(
     ignore_session: bool = False,
     write_state: bool = True,
 ) -> list[dict]:
-    """Always scan fresh 15m data and queue every eligible absorption.
+    """Always scan fresh 15m data and queue every eligible setup.
 
     This stage is independent of the pending confirmation queue. It runs on
     every pass, even when `pending_signals` is empty, and appends new setups
@@ -955,12 +993,13 @@ def scan_for_new_setups(
                 symbol, df, engine=engine, macro=macro, daily=daily
             )
             if setup is None:
-                log.info("%s: no absorption trigger", symbol)
+                log.info("%s: no setup trigger", symbol)
                 continue
 
             log.info(
-                "SCAN HIT | %s %s | absorption extreme=%.5f | score=%s",
-                symbol, setup.direction, setup.absorption.extreme, setup.score,
+                "SCAN HIT | %s %s | trigger=%s | anchor=%.5f | score=%s",
+                symbol, setup.direction, setup.trigger_kind,
+                setup.absorption.extreme, setup.score,
             )
 
             # Session gate is an entry gate, not a scanner gate. The scan above
@@ -1058,8 +1097,9 @@ def scan_for_new_setups(
                                 "score": setup.score, "confidence": setup.confidence,
                                 "status": "PENDING"})
                 log.info(
-                    "PENDING ABSORPTION %s %s entry=%.5f extreme=%.5f | waiting 5m confirmation",
-                    symbol, plan.direction, plan.entry, setup.absorption.extreme,
+                    "PENDING %s %s %s entry=%.5f anchor=%.5f | waiting 5m confirmation",
+                    setup.trigger_kind.upper(), symbol, plan.direction,
+                    plan.entry, setup.absorption.extreme,
                 )
             else:
                 emitted.append({"id": None, "symbol": symbol, "direction": plan.direction,
@@ -1067,8 +1107,9 @@ def scan_for_new_setups(
                                 "score": setup.score, "confidence": setup.confidence,
                                 "status": "OBSERVED"})
                 log.info(
-                    "OBSERVED SETUP %s %s entry=%.5f extreme=%.5f | scan-only, not queued",
-                    symbol, plan.direction, plan.entry, setup.absorption.extreme,
+                    "OBSERVED %s %s %s entry=%.5f anchor=%.5f | scan-only, not queued",
+                    setup.trigger_kind.upper(), symbol, plan.direction,
+                    plan.entry, setup.absorption.extreme,
                 )
 
         except Exception as exc:  # noqa: BLE001 - one symbol must never kill the loop

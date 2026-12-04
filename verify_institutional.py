@@ -21,7 +21,18 @@ from risk_manager import (
     validate_plan,
     volatility_multiplier,
 )
-from scanner import Zone, atr, detect_absorption, macro_diverges, scan_symbol
+from scanner import (
+    HTFBias,
+    StructureBreak,
+    Sweep,
+    VolumeProfile,
+    Zone,
+    atr,
+    detect_absorption,
+    detect_structural_setup,
+    macro_diverges,
+    scan_symbol,
+)
 from target_mapper import LiquidityTarget, select_liquidity_targets
 
 
@@ -81,6 +92,28 @@ def main() -> int:
     assert setup is not None, "absorption + VWAP should produce a setup"
     assert "Absorption + VWAP Bias" in setup.pattern
     assert setup.vwap < setup.entry
+    assert setup.trigger_kind == "absorption"
+
+    # Structural path: H1 bias + fresh OB/FVG reaction + sweep confirmation.
+    # This path exists so a clean SMC entry is not invisible when no absorption
+    # printed on the last few M15 candles.
+    entry = float(df["close"].iloc[-1])
+    structural = detect_structural_setup(
+        "EURUSD=X",
+        df,
+        atr(df),
+        [],
+        [StructureBreak(len(df) - 2, "bullish", 1.0000, False)],
+        [Zone("fvg", "bullish", 1.0010, 1.0005, len(df) - 3)],
+        [Zone("ob", "bullish", 1.0012, 1.0004, len(df) - 4)],
+        [Sweep(len(df) - 3, "bullish", 1.0002, 0.9998)],
+        VolumeProfile(1.0008, 1.0020, 0.9990, entry),
+        0.9995,
+        HTFBias("bullish", 0.9995, entry, True, False),
+    )
+    assert structural is not None, "SMC confluence should produce a setup"
+    assert structural.trigger_kind == "structural"
+    assert "SMC Confluence" in structural.pattern
 
     blocked, _ = macro_diverges("EURUSD=X", "long", {"DXY_pct": 0.4})
     assert blocked, "rising DXY must veto a long EURUSD"
