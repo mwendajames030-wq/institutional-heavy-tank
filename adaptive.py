@@ -198,7 +198,7 @@ class AdaptiveEngine:
             self.drift_events = state["drift_events"]
             self.updates = state["updates"]
             self.resolved_trades_count = int(
-                state.get("resolved_trades_count", state["updates"])
+                state.get("resolved_trades_count", 0)
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("Could not load adaptive state (%s) - starting fresh", exc)

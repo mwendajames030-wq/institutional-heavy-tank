@@ -255,6 +255,12 @@ class Store:
         ).fetchone()
         return int(row["n"]) if row else 0
 
+    def count_resolved_trades(self) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM signals WHERE outcome IS NOT NULL"
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
     def log_signal(self, **kw) -> int:
         tps = [float(x) for x in kw["take_profits"]]
         padded = (tps + [None, None, None, None])[:4]
@@ -1266,10 +1272,13 @@ def main(argv: list[str] | None = None) -> int:
 
     store = Store(cfg.sqlite_path)
     engine = AdaptiveEngine(path=Path(__file__).resolve().parent / "adaptive_engine.pkl")
+    # The DB is the source of truth for resolved live trades. Fakeout updates
+    # train the model but never advance this bootstrap counter.
+    engine.resolved_trades_count = store.count_resolved_trades()
     store.log_event(
         "info",
         f"Tank start | dry_run={cfg.dry_run} | symbols={len(cfg.symbols)} | "
-        f"engine_updates={engine.updates}",
+        f"engine_updates={engine.updates} | resolved_trades={engine.resolved_trades_count}",
     )
 
     stop = {"run": True}
