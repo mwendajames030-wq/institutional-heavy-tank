@@ -315,6 +315,21 @@ def main() -> int:
             tank.run_pass(cfg, astore, aengine)
         assert calls == ["scan", "confirm"], calls
         assert astore.pending_all() == []
+
+        # Scan-only must not resolve old signals, confirm pending rows, or
+        # write a new pending setup. It is observation, not execution.
+        with patch.object(
+            tank, "resolve_open_signals",
+            side_effect=AssertionError("scan-only must not resolve"),
+        ), patch.object(
+            tank, "process_pending_signals",
+            side_effect=AssertionError("scan-only must not confirm"),
+        ):
+            tank.run_pass(
+                cfg, astore, aengine,
+                write_state=False, confirm_pending=False,
+            )
+        assert astore.pending_all() == []
         astore.close()
 
     print("VERIFY_CONTINUOUS_SCAN_OK")

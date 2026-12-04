@@ -85,7 +85,7 @@ jobs:
 
       - name: Manual scan
         if: github.event.inputs.manual_scan == 'true'
-        run: python main.py --once --force-run --verbose
+        run: python main.py --once --force-run --scan-only --verbose
 
       - name: Live block
         if: github.event.inputs.test_signal != 'true' && github.event.inputs.manual_scan != 'true'

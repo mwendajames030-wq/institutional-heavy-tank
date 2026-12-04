@@ -855,12 +855,17 @@ def scan_for_new_setups(
     store: Store,
     engine: AdaptiveEngine,
     ignore_session: bool = False,
+    write_state: bool = True,
 ) -> list[dict]:
     """Always scan fresh 15m data and queue every eligible absorption.
 
     This stage is independent of the pending confirmation queue. It runs on
     every pass, even when `pending_signals` is empty, and appends new setups
     instead of replacing or waiting on older ones.
+
+    `write_state=False` is observation-only: it still scans and logs the full
+    liquidity map, but it does not resolve old signals, learn from them, or
+    queue a pending setup.
     """
     emitted: list[dict] = []
 
@@ -878,11 +883,12 @@ def scan_for_new_setups(
                 log.warning("%s: insufficient data (%d bars)", symbol, len(df))
                 continue
 
-            try:
-                resolve_open_signals(store, engine, symbol, df)
-            except Exception as exc:  # noqa: BLE001
-                log.exception("%s: outcome resolution failed - %s", symbol, exc)
-                store.log_event("error", f"{symbol}: outcome resolution failed: {exc}")
+            if write_state:
+                try:
+                    resolve_open_signals(store, engine, symbol, df)
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("%s: outcome resolution failed - %s", symbol, exc)
+                    store.log_event("error", f"{symbol}: outcome resolution failed: {exc}")
 
             daily_df = get_ohlcv(symbol, "1d", 180)
             daily = build_daily_context(symbol, df, daily_df)
@@ -950,36 +956,47 @@ def scan_for_new_setups(
             if setup.daily_opposed:
                 warning = "Macro Warning: Trading against Daily Bias"
                 daily_line = f"{daily_line} || {warning}" if daily_line else warning
-            pending_id = store.log_pending(
-                symbol=plan.symbol,
-                direction=plan.direction,
-                timeframe=cfg.timeframe,
-                entry=plan.entry,
-                stop_loss=plan.stop_loss,
-                take_profits=[tp.price for tp in plan.take_profits],
-                tp_labels=[tp.label for tp in plan.take_profits],
-                tp_rrs=[tp.rr for tp in plan.take_profits],
-                lots=plan.lots,
-                risk_pct=plan.risk_pct,
-                score=setup.score,
-                confidence=setup.confidence,
-                reasoning=reasoning,
-                setup_type=setup.pattern,
-                daily_line=daily_line,
-                features=features,
-                extreme=setup.absorption.extreme,
-                trigger_price=plan.entry,
-                session_label=session,
-                insight=_institutional_insight(setup, plan, macro),
-            )
-            emitted.append({"id": pending_id, "symbol": symbol, "direction": plan.direction,
-                            "entry": plan.entry, "sl": plan.stop_loss,
-                            "score": setup.score, "confidence": setup.confidence,
-                            "status": "PENDING"})
-            log.info(
-                "PENDING ABSORPTION %s %s entry=%.5f extreme=%.5f | waiting 5m confirmation",
-                symbol, plan.direction, plan.entry, setup.absorption.extreme,
-            )
+            insight = _institutional_insight(setup, plan, macro)
+            if write_state:
+                pending_id = store.log_pending(
+                    symbol=plan.symbol,
+                    direction=plan.direction,
+                    timeframe=cfg.timeframe,
+                    entry=plan.entry,
+                    stop_loss=plan.stop_loss,
+                    take_profits=[tp.price for tp in plan.take_profits],
+                    tp_labels=[tp.label for tp in plan.take_profits],
+                    tp_rrs=[tp.rr for tp in plan.take_profits],
+                    lots=plan.lots,
+                    risk_pct=plan.risk_pct,
+                    score=setup.score,
+                    confidence=setup.confidence,
+                    reasoning=reasoning,
+                    setup_type=setup.pattern,
+                    daily_line=daily_line,
+                    features=features,
+                    extreme=setup.absorption.extreme,
+                    trigger_price=plan.entry,
+                    session_label=session,
+                    insight=insight,
+                )
+                emitted.append({"id": pending_id, "symbol": symbol, "direction": plan.direction,
+                                "entry": plan.entry, "sl": plan.stop_loss,
+                                "score": setup.score, "confidence": setup.confidence,
+                                "status": "PENDING"})
+                log.info(
+                    "PENDING ABSORPTION %s %s entry=%.5f extreme=%.5f | waiting 5m confirmation",
+                    symbol, plan.direction, plan.entry, setup.absorption.extreme,
+                )
+            else:
+                emitted.append({"id": None, "symbol": symbol, "direction": plan.direction,
+                                "entry": plan.entry, "sl": plan.stop_loss,
+                                "score": setup.score, "confidence": setup.confidence,
+                                "status": "OBSERVED"})
+                log.info(
+                    "OBSERVED SETUP %s %s entry=%.5f extreme=%.5f | scan-only, not queued",
+                    symbol, plan.direction, plan.entry, setup.absorption.extreme,
+                )
 
         except Exception as exc:  # noqa: BLE001 - one symbol must never kill the loop
             log.exception("%s: unhandled error - %s", symbol, exc)
@@ -989,16 +1006,25 @@ def scan_for_new_setups(
     return emitted
 
 
-def run_pass(cfg: Settings, store: Store, engine: AdaptiveEngine, ignore_session: bool = False) -> list[dict]:
+def run_pass(
+    cfg: Settings,
+    store: Store,
+    engine: AdaptiveEngine,
+    ignore_session: bool = False,
+    write_state: bool = True,
+    confirm_pending: bool = True,
+) -> list[dict]:
     """Scan for new setups first, then confirm older pending absorptions.
 
-    Both stages run on every pass. There is no `if pending: ... else: ...`
+    Both stages run on every live pass. There is no `if pending: ... else: ...`
     branch, so the scanner cannot be starved by the confirmation queue.
+    Scan-only mode disables both state writes and pending confirmation.
     """
     emitted = scan_for_new_setups(
-        cfg, store, engine, ignore_session=ignore_session
+        cfg, store, engine, ignore_session=ignore_session, write_state=write_state
     )
-    process_pending_signals(store, engine, cfg)
+    if confirm_pending:
+        process_pending_signals(store, engine, cfg)
     return emitted
 
 
@@ -1110,6 +1136,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--symbols", type=str, default="", help="comma-separated override")
     parser.add_argument("--ignore-session", action="store_true", help="scan outside kill zones")
     parser.add_argument("--force-run", action="store_true", help="bypass kill-zone gate and scan now")
+    parser.add_argument(
+        "--scan-only",
+        action="store_true",
+        help="observation-only scan: no pending queue, no confirmation, no learning writes",
+    )
     parser.add_argument("--test-signal", action="store_true", help="broadcast a JTECH format test signal")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -1175,6 +1206,8 @@ def main(argv: list[str] | None = None) -> int:
                     store,
                     engine,
                     ignore_session=args.force_run,
+                    write_state=not args.scan_only,
+                    confirm_pending=not args.scan_only,
                 )
                 gi += 1
                 if not stop["run"]:
@@ -1187,6 +1220,8 @@ def main(argv: list[str] | None = None) -> int:
                     store,
                     engine,
                     ignore_session=args.ignore_session or args.force_run,
+                    write_state=not args.scan_only,
+                    confirm_pending=not args.scan_only,
                 )
                 if args.once:
                     break
