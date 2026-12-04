@@ -37,7 +37,7 @@ import sys
 
 import pandas as pd
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from adaptive import AdaptiveEngine
@@ -62,7 +62,7 @@ from risk_manager import (
     validate_plan,
 )
 from scanner import atr, find_swings, scan_for_absorption, setup_features
-from telegram_notifier import send_trade_signal
+from telegram_notifier import send_heartbeat, send_trade_signal
 
 log = logging.getLogger("heavy_tank")
 
@@ -142,6 +142,12 @@ CREATE TABLE IF NOT EXISTS events (
     level   TEXT NOT NULL,
     message TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rejections (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_utc  TEXT NOT NULL,
+    symbol  TEXT NOT NULL,
+    reason  TEXT NOT NULL
+);
 """
 
 _SIGNAL_COOLDOWN_MIN = 60
@@ -213,6 +219,41 @@ class Store:
             (datetime.now(timezone.utc).isoformat(), level, message),
         )
         self.conn.commit()
+
+    def last_event_ts(self, level: str) -> datetime | None:
+        row = self.conn.execute(
+            "SELECT ts_utc FROM events WHERE level=? ORDER BY id DESC LIMIT 1",
+            (level,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            stamp = datetime.fromisoformat(row["ts_utc"])
+        except (TypeError, ValueError):
+            return None
+        return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+
+    def log_rejection(self, symbol: str, reason: str) -> None:
+        self.conn.execute(
+            "INSERT INTO rejections (ts_utc, symbol, reason) VALUES (?, ?, ?)",
+            (datetime.now(timezone.utc).isoformat(), symbol, reason),
+        )
+        self.conn.commit()
+
+    def top_rejections(self, since_iso: str, limit: int = 5) -> list[tuple[str, int]]:
+        rows = self.conn.execute(
+            """SELECT reason, COUNT(*) AS hits FROM rejections
+               WHERE ts_utc >= ? GROUP BY reason
+               ORDER BY hits DESC, reason ASC LIMIT ?""",
+            (since_iso, limit),
+        ).fetchall()
+        return [(row["reason"], int(row["hits"])) for row in rows]
+
+    def count_open(self) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM signals WHERE status='OPEN'"
+        ).fetchone()
+        return int(row["n"]) if row else 0
 
     def log_signal(self, **kw) -> int:
         tps = [float(x) for x in kw["take_profits"]]
@@ -445,7 +486,7 @@ def resolve_open_signals(
 
         # Partial-fill grading: each mapped pool pays its weight. After TP1 the
         # runner is risk-free. After TP2 it trails behind the most recent M15
-        # swing. A single final pool is trailed from the start.
+        # swing. A single-pool plan is trailed from the start.
         weights = tp_weights_for_count(len(tp_prices))
         if not weights:
             continue
@@ -652,7 +693,12 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
         else:
             reason = f"absorption extreme {extreme:.5f} breached"
         try:
-            engine.update(features, PENDING_FAKEOUT_R, symbol=row["symbol"])
+            engine.update(
+                features,
+                PENDING_FAKEOUT_R,
+                symbol=row["symbol"],
+                count_trade=False,
+            )
         except Exception as exc:  # noqa: BLE001
             log.exception("%s: fakeout learning failed - %s", row["symbol"], exc)
         store.log_outcome(
@@ -850,6 +896,12 @@ def _institutional_insight(setup, plan, macro: dict[str, float]) -> str:
 # --------------------------------------------------------------------------- #
 #  One pass of the tank
 # --------------------------------------------------------------------------- #
+def _record_rejection(store: Store, symbol: str, reason: str, write_state: bool) -> None:
+    """Persist a scan/risk rejection for the 6-hour heartbeat."""
+    if write_state:
+        store.log_rejection(symbol, reason)
+
+
 def scan_for_new_setups(
     cfg: Settings,
     store: Store,
@@ -880,6 +932,7 @@ def scan_for_new_setups(
             # Fresh OHLCV on every pass, regardless of the pending queue.
             df = get_ohlcv(symbol, cfg.timeframe, cfg.bars)
             if df.empty or len(df) < 50:
+                _record_rejection(store, symbol, "insufficient data", write_state)
                 log.warning("%s: insufficient data (%d bars)", symbol, len(df))
                 continue
 
@@ -908,6 +961,9 @@ def scan_for_new_setups(
             # already ran; outside a kill zone the setup is observed but not
             # added to the confirmation queue.
             if session is None and not ignore_session:
+                _record_rejection(
+                    store, symbol, "outside kill zone", write_state
+                )
                 log.info(
                     "%s: setup found outside %s kill zone - not queued",
                     symbol, asset_class(symbol),
@@ -915,6 +971,7 @@ def scan_for_new_setups(
                 continue
 
             flow = analyse_flow(df)
+            rejection: list[str] = []
             plan = build_trade_plan(
                 setup,
                 df,
@@ -922,21 +979,31 @@ def scan_for_new_setups(
                 cfg.account_balance,
                 daily_df=daily_df,
                 win_rate=setup.confidence,
+                resolved_trades_count=engine.resolved_trades_count,
+                rejection=rejection,
             )
-            if plan is None or not validate_plan(plan, cfg.risk):
-                log.info("%s: rejected at risk stage", symbol)
+            if plan is None:
+                reason = rejection[0] if rejection else "risk model rejected"
+                _record_rejection(store, symbol, reason, write_state)
+                log.info("%s: rejected at risk stage | %s", symbol, reason)
+                continue
+            if not validate_plan(plan, cfg.risk):
+                _record_rejection(store, symbol, "risk validation failed", write_state)
+                log.info("%s: rejected at risk stage | validation failed", symbol)
                 continue
 
             # Scheduled runs obey the 20-minute macro window. A manual
             # --force-run is an explicit override (Kanha trading now), so it
             # bypasses this gate the same way it bypasses kill zones.
             if not ignore_session and not in_macro_window():
+                _record_rejection(store, symbol, "outside macro window", write_state)
                 log.info("%s: Outside 20m Macro - entry skipped", symbol)
                 continue
 
             if store.was_recent(symbol, plan.direction) or store.was_recent_pending(
                 symbol, plan.direction
             ):
+                _record_rejection(store, symbol, "duplicate signal cooldown", write_state)
                 log.info("%s: duplicate %s signal within cooldown", symbol, plan.direction)
                 continue
 
@@ -1006,6 +1073,39 @@ def scan_for_new_setups(
     return emitted
 
 
+def maybe_send_heartbeat(cfg: Settings, store: Store) -> bool:
+    """Send the 6-hour ops heartbeat when the persisted window has elapsed."""
+    now = datetime.now(timezone.utc)
+    interval = timedelta(hours=max(float(cfg.heartbeat_hours), 0.01))
+    last = store.last_event_ts("heartbeat")
+    if last is not None and now - last < interval:
+        return False
+
+    since = now - interval
+    rejections = store.top_rejections(since.isoformat(), 5)
+    pending = len(store.pending_all())
+    open_signals = store.count_open()
+    active_scans = len(cfg.symbols)
+
+    sent = send_heartbeat(
+        active_scans=active_scans,
+        pending=pending,
+        open_signals=open_signals,
+        rejections=rejections,
+        window_hours=float(cfg.heartbeat_hours),
+    )
+    if sent:
+        store.log_event(
+            "heartbeat",
+            f"active={active_scans} pending={pending} open={open_signals}",
+        )
+        log.info(
+            "HEARTBEAT SENT | active=%d pending=%d open=%d rejections=%d",
+            active_scans, pending, open_signals, len(rejections),
+        )
+    return sent
+
+
 def run_pass(
     cfg: Settings,
     store: Store,
@@ -1025,6 +1125,8 @@ def run_pass(
     )
     if confirm_pending:
         process_pending_signals(store, engine, cfg)
+    if write_state:
+        maybe_send_heartbeat(cfg, store)
     return emitted
 
 

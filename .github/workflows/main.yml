@@ -52,6 +52,7 @@ jobs:
       OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
       DRY_RUN: "true"
       ACCOUNT_BALANCE: "10000"
+      HEARTBEAT_HOURS: "6"
 
     steps:
       - name: Checkout

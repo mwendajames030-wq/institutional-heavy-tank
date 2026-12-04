@@ -10,9 +10,9 @@ is likely to sit:
     IRL  recent unmitigated swing highs/lows, order blocks, fair value gaps
 
 Targets are sorted by distance from entry in the trade direction. TP1 is the
-nearest pool that pays more than the stop distance. If a large run is ahead,
-the mapper returns a single final pool so the trade can be trailed instead of
-being sliced into a forced four-step ladder.
+nearest pool that pays at least 1:1 against the stop distance. If the nearest
+pool is inside 1:1, the next pool is considered; if no pool clears 1:1 the
+trade is rejected as an insufficient liquidity target.
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ from scanner import (
 log = logging.getLogger("heavy_tank.targets")
 
 MAX_LIQUIDITY_TPS = 3
-MASSIVE_RUN_MULTIPLE = 3.0
 
 
 @dataclass(frozen=True)
@@ -186,7 +185,7 @@ def map_liquidity_targets(
         if target is None:
             continue
         distance = (target - entry) if long else (entry - target)
-        if distance <= stop_distance + 1e-12:
+        if distance + 1e-12 < stop_distance:
             continue
         if any(abs(target - prior) <= tolerance for prior in seen):
             continue
@@ -196,7 +195,7 @@ def map_liquidity_targets(
 
     targets.sort(key=lambda item: item.distance)
     log.info(
-        "%s: LIQUIDITY SCAN | ERL+IRL pools beyond %.5f | kept=%d",
+        "%s: LIQUIDITY SCAN | ERL+IRL pools at or beyond %.5f | kept=%d",
         setup.symbol,
         stop_distance,
         len(targets),
@@ -216,15 +215,6 @@ def map_liquidity_targets(
 def select_liquidity_targets(
     targets: list[LiquidityTarget],
     max_targets: int = MAX_LIQUIDITY_TPS,
-    massive_multiple: float = MASSIVE_RUN_MULTIPLE,
 ) -> list[LiquidityTarget]:
-    """Choose 1-3 pools. A large run gets one final pool for swing trailing."""
-    if not targets:
-        return []
-    if (
-        len(targets) >= 4
-        and targets[0].distance > 0
-        and targets[-1].distance >= targets[0].distance * massive_multiple
-    ):
-        return [targets[-1]]
-    return targets[:max_targets]
+    """Choose the nearest 1-3 pools that clear the 1:1 filter."""
+    return targets[:max_targets] if targets else []

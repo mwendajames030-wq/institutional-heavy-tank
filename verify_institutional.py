@@ -16,10 +16,13 @@ from risk_manager import (
     build_trade_plan,
     floor_lots,
     quarter_kelly,
+    select_risk_fraction,
+    tp_weights_for_count,
     validate_plan,
     volatility_multiplier,
 )
 from scanner import Zone, atr, detect_absorption, macro_diverges, scan_symbol
+from target_mapper import LiquidityTarget, select_liquidity_targets
 
 
 def _frame(n: int = 120) -> pd.DataFrame:
@@ -95,6 +98,29 @@ def main() -> int:
     assert volatility_multiplier(1.30, 1.00)[1] == 0.75
     assert volatility_multiplier(1.00, 1.00)[1] == 1.00
 
+    # Bootstrap risk: 1% baseline until 20 resolved trades, then Quarter Kelly.
+    # Kelly <= 0.1% floors at 0.25% until the 50-trade edge window closes.
+    rcfg = RiskConfig()
+    assert select_risk_fraction(0, 0.20, rcfg) == (0.01, "BASELINE")
+    assert select_risk_fraction(19, 0.0, rcfg) == (0.01, "BASELINE")
+    assert select_risk_fraction(20, 0.0005, rcfg) == (0.0025, "KELLY_FLOOR")
+    assert select_risk_fraction(49, 0.0, rcfg) == (0.0025, "KELLY_FLOOR")
+    assert select_risk_fraction(50, 0.0, rcfg) == (0.0, "KELLY")
+    assert select_risk_fraction(20, 0.02, rcfg) == (0.01, "KELLY")
+
+    # TP1 is a 50% partial for every multi-target ladder.
+    assert tp_weights_for_count(1) == [1.0]
+    assert tp_weights_for_count(2) == [0.5, 0.5]
+    assert tp_weights_for_count(3) == [0.5, 0.3, 0.2]
+
+    # Nearest pools win; the mapper no longer collapses to a far final pool.
+    pools = [
+        LiquidityTarget(1.01, "Swing High", "internal", 0.01, 1.0),
+        LiquidityTarget(1.02, "FVG", "internal", 0.02, 2.0),
+        LiquidityTarget(1.03, "PDH", "external", 0.03, 3.0),
+    ]
+    assert [p.price for p in select_liquidity_targets(pools)] == [1.01, 1.02, 1.03]
+
     # Lot step floors, never rounds up: 0.0253 -> 0.02, so risk cannot cross cap.
     assert abs(floor_lots(0.0253) - 0.02) < 1e-12
     assert abs(floor_lots(0.0600) - 0.06) < 1e-12
@@ -103,12 +129,14 @@ def main() -> int:
     plan = build_trade_plan(setup, df, daily_df=_daily())
     assert plan is not None and validate_plan(plan)
     assert 1 <= len(plan.take_profits) <= 3, "liquidity map must not force a 4-tier ladder"
-    assert plan.rr_to_first > 1.0, "TP1 must beat the stop distance"
+    assert plan.rr_to_first >= 1.0 - 1e-9, "TP1 must clear the 1:1 minimum"
     assert plan.runway_rr + 0.01 >= plan.rr_to_first
     assert all(tp.label for tp in plan.take_profits), "every TP needs a liquidity label"
     assert all(tp.pips > 0 for tp in plan.take_profits)
-    assert plan.kelly_quarter > 0 and 0 < plan.risk_fraction <= 0.005
-    assert plan.vol_mult in (0.50, 0.75, 1.00)
+    assert plan.risk_mode == "BASELINE", plan.risk_mode
+    assert abs(plan.risk_fraction - 0.01) < 1e-12
+    assert plan.resolved_trades_count == 0
+    assert plan.vol_mult == 1.0, "bootstrap risk bypasses volatility cuts"
 
     # Structural stop: recent M15 OB boundary invalidates the idea; the stop
     # sits beyond the supporting structure with a 1.5*ATR buffer.
@@ -157,9 +185,10 @@ def main() -> int:
         row = store.get_signal(sig_id)
         assert row["outcome"] == "win", dict(row)
         outcome = store.all_outcomes()[-1]
-        # TP1 pays 40% of 5R, then the runner is stopped at breakeven.
-        assert abs(float(outcome["r_multiple"]) - 2.0) < 1e-6, dict(outcome)
+        # TP1 pays 50% of 5R, then the runner is stopped at breakeven.
+        assert abs(float(outcome["r_multiple"]) - 2.5) < 1e-6, dict(outcome)
         assert engine.updates == 1
+        assert engine.resolved_trades_count == 1
 
     # Trailing stop: after TP2 the runner follows the most recent M15 swing low
     # instead of sitting at break-even. A later wick through that swing books the
@@ -332,7 +361,26 @@ def main() -> int:
         assert astore.pending_all() == []
         astore.close()
 
+    # Six-hour heartbeat: send once, persist the window, then stay quiet.
+    with tempfile.TemporaryDirectory() as tmp:
+        hstore = Store(str(Path(tmp) / "heartbeat.db"))
+        hstore.log_rejection("EURUSD=X", "insufficient liquidity target")
+        hstore.log_rejection("EURUSD=X", "insufficient liquidity target")
+        hstore.log_rejection("GBPUSD=X", "outside kill zone")
+        hcfg = dataclasses.replace(
+            settings, symbols=("EURUSD=X", "GBPUSD=X"), heartbeat_hours=6.0
+        )
+        with patch.object(tank, "send_heartbeat", return_value=True) as hb:
+            assert tank.maybe_send_heartbeat(hcfg, hstore) is True
+            hb.assert_called_once()
+            assert hstore.last_event_ts("heartbeat") is not None
+            assert tank.maybe_send_heartbeat(hcfg, hstore) is False
+        top = hstore.top_rejections("2000-01-01T00:00:00+00:00", 5)
+        assert top[0] == ("insufficient liquidity target", 2), top
+        hstore.close()
+
     print("VERIFY_CONTINUOUS_SCAN_OK")
+    print("VERIFY_HEARTBEAT_OK")
     print("VERIFY_PENDING_OK")
     print("VERIFY_INSTITUTIONAL_OK")
     print(

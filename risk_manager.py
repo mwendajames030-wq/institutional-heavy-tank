@@ -8,23 +8,26 @@ recent M15 order block or the liquidity sweep extreme, then adds a 1.5x ATR(14)
 buffer. A close back through the structural anchor invalidates the pending trade
 before the buffered stop is reached.
 
-Sizing is Quarter Kelly with ATR volatility targeting:
+Sizing is a bootstrap-then-Kelly model:
 
-    f* = (b * p - q) / b                  b = target R:R, p = win probability
-    quarter = 0.25 * f*
-    risk = min(max_risk_per_trade, quarter) * volatility_multiplier
+    resolved_trades_count < 20   -> risk = 1% baseline
+    resolved_trades_count >= 20  -> f* = (b * p - q) / b
+                                    quarter = 0.25 * f*
+                                    risk = min(1%, quarter)
+    20..49 and quarter <= 0.1%   -> risk = 0.25% floor
+    resolved_trades_count >= 50  -> no floor; a non-positive edge sizes to zero
 
-If p < 40% or f* <= 0, size goes to zero. If current ATR is 1.5x its 20-period
-average, size is halved; at 1.25x it is cut to 75%.
+ATR volatility targeting resumes only once Kelly is fully in control. The
+bootstrap and edge-window floor are fixed policy risk.
 
 Targets are liquidity-mapped, not fixed-R. The engine scans external range
 liquidity (PDH/PDL, PWH/PWL, session highs/lows) and internal range liquidity
 (recent swing points, order blocks, fair value gaps), then assigns TP1..TP3 to
-the nearest pools in trade direction. A large run ahead can collapse to a single
-final pool so the position can be trailed instead of force-sliced.
+the nearest pools in trade direction. TP1 must clear the structural stop by at
+least 1:1; if the nearest pool is inside 1:1, the next pool is considered.
 
-The only hard reward rule is TP1 distance > stop distance. If structure does not
-pay more than the risk, the trade aborts.
+The only hard reward rule is TP1 distance >= stop distance. If no pool qualifies,
+the trade aborts with an insufficient-liquidity rejection.
 
 Contract sizes are broker conventions, not opinions:
     * FX majors      : 100,000 base units  => $10 per pip per standard lot.
@@ -50,9 +53,9 @@ log = logging.getLogger("heavy_tank.risk")
 # from the liquidity map. One target keeps the full position open for trailing.
 LIQUIDITY_TP_WEIGHTS = {
     1: (1.0,),
-    2: (0.60, 0.40),
+    2: (0.50, 0.50),
     3: (0.50, 0.30, 0.20),
-    4: (0.40, 0.30, 0.20, 0.10),
+    4: (0.50, 0.25, 0.15, 0.10),
 }
 
 
@@ -101,6 +104,8 @@ class TradePlan:
     kelly_f: float = 0.0
     kelly_quarter: float = 0.0
     risk_fraction: float = 0.0
+    risk_mode: str = ""
+    resolved_trades_count: int = 0
     atr_now: float = 0.0
     atr_avg: float = 0.0
     vol_ratio: float = 1.0
@@ -223,6 +228,29 @@ def quarter_kelly(
     return p, f_star, max(0.0, fraction * f_star)
 
 
+def select_risk_fraction(
+    resolved_trades_count: int,
+    kelly_quarter: float,
+    cfg: RiskConfig | None = None,
+) -> tuple[float, str]:
+    """Bootstrap risk -> Quarter Kelly -> edge-window floor.
+
+    The counter is the persisted number of resolved live trades, not raw model
+    updates. Fakeouts train the model but do not advance this counter.
+    """
+    cfg = cfg or settings.risk
+    count = max(0, int(resolved_trades_count))
+    kelly = max(0.0, float(kelly_quarter))
+
+    if count < cfg.bootstrap_trades:
+        return min(cfg.max_risk_per_trade, cfg.bootstrap_risk), "BASELINE"
+
+    if count < cfg.edge_window_trades and kelly <= cfg.kelly_floor_trigger:
+        return min(cfg.max_risk_per_trade, cfg.kelly_floor), "KELLY_FLOOR"
+
+    return min(cfg.max_risk_per_trade, kelly), "KELLY"
+
+
 def volatility_multiplier(
     atr_now: float,
     atr_avg: float,
@@ -313,22 +341,31 @@ def build_trade_plan(
     balance: float | None = None,
     daily_df: pd.DataFrame | None = None,
     win_rate: float | None = None,
+    resolved_trades_count: int | None = None,
+    rejection: list[str] | None = None,
 ) -> TradePlan | None:
     """
     Build an institutional plan:
 
         stop   = recent M15 order block / sweep extreme +/- 1.5*ATR
-        size   = Quarter Kelly, capped, then ATR volatility-targeted
+        size   = 1% baseline until 20 closes, then Quarter Kelly with a
+                 0.25% edge-window floor until 50 closes
         target = nearest external/internal liquidity pools in trade direction
         TPs    = 1-3 real pools, no forced R ladder
-        abort  = no pool pays more than the stop distance
+        abort  = no pool pays at least 1:1 against the stop distance
     """
     cfg = cfg or settings.risk
     balance = balance or settings.account_balance
+    resolved_count = max(0, int(resolved_trades_count or 0))
+
+    def _reject(reason: str) -> None:
+        if rejection is not None:
+            rejection.append(reason)
 
     atr_series = atr(df, cfg.atr_period)
     atr_val = float(atr_series.iloc[-1])
     if atr_val <= 0:
+        _reject("ATR unavailable")
         return None
     atr_avg = float(atr_series.tail(cfg.vol_lookback).mean())
 
@@ -338,6 +375,7 @@ def build_trade_plan(
     )
     stop_distance = (setup.entry - stop) if long else (stop - setup.entry)
     if stop_distance <= 0:
+        _reject("invalid structural stop")
         return None
     log.info(
         "%s: STOP | anchor=%s %.5f | stop=%.5f | buffer=%.1fxATR | invalidate=%.5f",
@@ -349,11 +387,13 @@ def build_trade_plan(
     daily_vp = volume_profile(daily) if daily is not None and not daily.empty else None
     vp = daily_vp or setup.vp
     if vp is None:
+        _reject("volume profile unavailable")
         log.info("%s: no volume profile - aborting", setup.symbol)
         return None
 
     adr_val = _daily_adr(daily, cfg.adr_period)
     if adr_val <= 0:
+        _reject("daily ADR unavailable")
         log.info("%s: daily ADR unavailable - aborting", setup.symbol)
         return None
 
@@ -390,14 +430,17 @@ def build_trade_plan(
     )
     selected = select_liquidity_targets(candidates)
     if not selected:
+        _reject("insufficient liquidity target")
         log.info(
-            "%s: LIQUIDITY ABORT | no ERL/IRL pool beyond %.1fR (%.0f pips)",
-            setup.symbol, 1.0, stop_distance / pip,
+            "%s: REJECT: insufficient liquidity target | no ERL/IRL pool at or "
+            "beyond 1.0R (%.0f pips)",
+            setup.symbol, stop_distance / pip,
         )
         return None
-    if selected[0].rr <= 1.0 + 1e-9:
+    if selected[0].rr < 1.0 - 1e-9:
+        _reject("insufficient liquidity target")
         log.info(
-            "%s: LIQUIDITY ABORT | TP1 %.2fR does not beat stop distance",
+            "%s: REJECT: insufficient liquidity target | TP1 %.2fR is below 1:1",
             setup.symbol, selected[0].rr,
         )
         return None
@@ -443,16 +486,30 @@ def build_trade_plan(
             setup.symbol, kelly_p, kelly_f, kelly_quarter,
             cfg.kelly_min_win_rate * 100.0,
         )
+
+    risk_fraction, risk_mode = select_risk_fraction(
+        resolved_count, kelly_quarter, cfg
+    )
+    if risk_fraction <= 0:
+        _reject("Kelly edge exhausted")
+        log.info(
+            "%s: KELLY EXHAUSTED | resolved=%d | no edge, size zero",
+            setup.symbol, resolved_count,
+        )
         return None
 
-    risk_fraction = min(cfg.max_risk_per_trade, kelly_quarter)
-    vol_ratio, vol_mult = volatility_multiplier(
+    vol_ratio, vol_target_mult = volatility_multiplier(
         atr_val,
         atr_avg,
         cfg.vol_expansion_ratio,
         cfg.vol_expansion_cut,
         cfg.vol_mid_ratio,
         cfg.vol_mid_cut,
+    )
+    # Bootstrap and edge-window floor risk are fixed by policy. ATR volatility
+    # targeting resumes once Kelly is fully in control at 50 resolved trades.
+    vol_mult = (
+        1.0 if risk_mode in {"BASELINE", "KELLY_FLOOR"} else vol_target_mult
     )
     risk_amount = balance * risk_fraction * vol_mult
     value_per_unit = _value_per_price_unit(setup.symbol, setup.entry)
@@ -461,15 +518,18 @@ def build_trade_plan(
     # never cross the Kelly / hard cap because of position rounding.
     lots = floor_lots(raw_lots)
     if lots <= 0:
+        _reject("position below broker minimum")
         log.info("%s: sized to %.4f lots - below broker minimum, skipping", setup.symbol, raw_lots)
         return None
 
     risk_pct = (lots * stop_distance * value_per_unit) / balance * 100.0
     log.info(
-        "%s: SIZE | p=%.3f f*=%.3f quarter=%.4f cap=%.4f vol=%.2fx mult=%.2f "
-        "budget=$%.2f lots=%.2f risk=%.3f%%",
-        setup.symbol, kelly_p, kelly_f, kelly_quarter, risk_fraction,
-        vol_ratio, vol_mult, risk_amount, lots, risk_pct,
+        "%s: SIZE | mode=%s resolved=%d | p=%.3f f*=%.3f quarter=%.4f "
+        "risk_frac=%.4f cap=%.4f vol=%.2fx mult=%.2f budget=$%.2f "
+        "lots=%.2f risk=%.3f%%",
+        setup.symbol, risk_mode, resolved_count, kelly_p, kelly_f,
+        kelly_quarter, risk_fraction, cfg.max_risk_per_trade, vol_ratio,
+        vol_mult, risk_amount, lots, risk_pct,
     )
     daily_bias = ctx.bias if ctx is not None else "neutral"
     daily_line = ctx.telegram_line() if ctx is not None else ""
@@ -478,9 +538,10 @@ def build_trade_plan(
         f"target={target_pips:.0f} pips; daily_bias={daily_bias}; "
         f"daily POC={vp.poc:.5f} VAH={vp.vah:.5f} VAL={vp.val:.5f}; "
         f"kelly_p={kelly_p:.3f} kelly_f={kelly_f:.3f} quarter={kelly_quarter:.4f}; "
+        f"risk_mode={risk_mode} resolved={resolved_count}; "
         f"atr_ratio={vol_ratio:.2f} vol_mult={vol_mult:.2f}; "
         f"stop_anchor={stop_anchor_kind} {stop_anchor:.5f}; "
-        f"risk ${risk_amount:,.2f} ({risk_fraction * 100:.2f}% Kelly cap)"
+        f"risk ${risk_amount:,.2f} ({risk_fraction * 100:.2f}% policy risk)"
     )
 
     return TradePlan(
@@ -514,6 +575,8 @@ def build_trade_plan(
         kelly_f=kelly_f,
         kelly_quarter=kelly_quarter,
         risk_fraction=risk_fraction,
+        risk_mode=risk_mode,
+        resolved_trades_count=resolved_count,
         atr_now=atr_val,
         atr_avg=atr_avg,
         vol_ratio=vol_ratio,
@@ -529,9 +592,9 @@ def validate_plan(plan: TradePlan, cfg: RiskConfig | None = None) -> bool:
     if not plan.take_profits:
         log.warning("%s rejected: no liquidity take-profit mapped", plan.symbol)
         return False
-    if plan.rr_to_first <= 1.0 + 1e-9:
+    if plan.rr_to_first < 1.0 - 1e-9:
         log.warning(
-            "%s rejected: TP1 %.2fR does not beat the stop distance", plan.symbol,
+            "%s rejected: TP1 %.2fR is below the 1:1 minimum", plan.symbol,
             plan.rr_to_first,
         )
         return False

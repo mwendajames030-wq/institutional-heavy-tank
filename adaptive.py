@@ -109,6 +109,7 @@ class AdaptiveEngine:
     path: Path | None = None
     drift_events: int = 0
     updates: int = 0
+    resolved_trades_count: int = 0
     # symbol -> ADWIN detector; the global detector lives in __post_init__
     detectors: dict[str, ADWIN] = field(default_factory=dict)
 
@@ -138,8 +139,18 @@ class AdaptiveEngine:
         """Public persistence hook used after batch resolutions."""
         self._save()
 
-    def update(self, features: dict, r_multiple: float, symbol: str | None = None) -> bool:
-        """Feed a resolved outcome back in. Returns True if drift was detected."""
+    def update(
+        self,
+        features: dict,
+        r_multiple: float,
+        symbol: str | None = None,
+        count_trade: bool = True,
+    ) -> bool:
+        """Feed a resolved outcome back in. Returns True if drift was detected.
+
+        `count_trade=False` is used for pre-entry fakeouts: they train the
+        model, but they do not advance the live-trade bootstrap counter.
+        """
         # River's VectorDict only accepts real numbers. Drop anything that is
         # not coercible so a stray label can never stop the learning loop.
         clean: dict[str, float] = {}
@@ -152,6 +163,8 @@ class AdaptiveEngine:
         r_multiple = float(r_multiple)
         self.hedge.learn_one(features, r_multiple)
         self.updates += 1
+        if count_trade:
+            self.resolved_trades_count += 1
 
         won = 1.0 if r_multiple > 0 else 0.0
         self.adwin.update(won)
@@ -184,6 +197,9 @@ class AdaptiveEngine:
             self.detectors = state["detectors"]
             self.drift_events = state["drift_events"]
             self.updates = state["updates"]
+            self.resolved_trades_count = int(
+                state.get("resolved_trades_count", state["updates"])
+            )
         except Exception as exc:  # noqa: BLE001
             log.warning("Could not load adaptive state (%s) - starting fresh", exc)
 
@@ -199,6 +215,7 @@ class AdaptiveEngine:
                         "detectors": self.detectors,
                         "drift_events": self.drift_events,
                         "updates": self.updates,
+                        "resolved_trades_count": self.resolved_trades_count,
                     },
                     fh,
                 )

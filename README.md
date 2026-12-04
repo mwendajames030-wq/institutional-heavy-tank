@@ -7,9 +7,10 @@ Heavy Tank is a **signal generation and risk engine**, not a blind bot. Its core
 trigger is institutional absorption with a soft VWAP bias. Liquidity sweeps,
 market structure, fair value gaps, order blocks, daily context and macro
 divergence are logged as supporting or opposing context instead of hard vetoes.
-Every idea is sized to a hard 0.5% risk budget and published after the absorption
-extreme holds for five minutes. Live order placement is gated behind
-`DRY_RUN=false` and an MT5 broker connection.
+Every idea starts at a 1% bootstrap risk budget, then moves to Quarter Kelly
+after 20 resolved trades. Signals publish only after the absorption extreme
+holds for five minutes. Live order placement is gated behind `DRY_RUN=false`
+and an MT5 broker connection.
 
 ---
 
@@ -29,7 +30,7 @@ extreme holds for five minutes. Live order placement is gated behind
                  └─────┬──────┘                                              │
                        ▼                                                     ▼
                  ┌────────────┐   ATR structural stop · liquidity TP map    │
-                 │risk_manager│   1-3 liquidity TPs · 0.5% position sizing    │
+                 │risk_manager│   1-3 liquidity TPs · 1% bootstrap / Kelly    │
                  └─────┬──────┘                                              │
                        ▼                                                     ▼
                  ┌──────────────┐  5m retest  ┌─────────────────┐   ┌──────────┐
@@ -52,9 +53,9 @@ extreme holds for five minutes. Live order placement is gated behind
 | `scanner.py` | Absorption + soft VWAP bias + context notes → `Setup`. |
 | `order_flow.py` | BVC delta, CVD, divergence, absorption, iceberg heuristic. |
 | `ai_brain.py` | Optional news/macro/LLM research layer; no longer on the signal path. |
-| `risk_manager.py` | ATR structural stop, liquidity target map, Quarter Kelly sizing → `TradePlan`. |
-| `target_mapper.py` | ERL/IRL pool discovery and TP assignment (PDH/PDL, sessions, swings, OB, FVG). |
-| `telegram_notifier.py` | Formatted signal dispatch via Bot API (requests only). |
+| `risk_manager.py` | ATR structural stop, liquidity target map, 1% bootstrap → Quarter Kelly sizing → `TradePlan`. |
+| `target_mapper.py` | ERL/IRL pool discovery and nearest-pool TP assignment (PDH/PDL, sessions, swings, OB, FVG). |
+| `telegram_notifier.py` | Formatted signal dispatch and 6-hour ops heartbeat via Bot API. |
 | `main.py` | Kill-zone gate → scan → risk → pending 5m retest → Telegram → SQLite log. |
 
 ---
@@ -93,10 +94,10 @@ of blocking the signal.
 **Liquidity targets.** `target_mapper.py` scans external range liquidity
 (PDH/PDL, PWH/PWL, session highs/lows) and internal range liquidity (swing
 points, order blocks, fair value gaps), sorts pools by distance, and assigns
-TP1–TP3. The only hard reward rule is TP1 distance > stop distance. A large
-run ahead can collapse to one final pool and trail the M15 swing instead of
-forcing a four-step ladder. A level directly ahead inside 20% of ADR is logged
-as a warning, not treated as a veto.
+TP1–TP3 to the nearest pools. TP1 must clear the structural stop by at least
+1:1; if the nearest pool is inside 1:1, the next pool is considered, and if
+none qualify the plan is rejected as an insufficient liquidity target. A level
+directly ahead inside 20% of ADR is logged as a warning, not treated as a veto.
 
 **Online learning.** [River](https://github.com/online-ml/river) provides
 incremental models (`learn_one` / `predict_proba_one`). The `OnlineEdgeModel`
@@ -146,7 +147,8 @@ All knobs live in `config.py` and are overridable via `.env`:
 |---|---|
 | `DRY_RUN=true` | Emit signals only, never place live orders (default). |
 | `ACCOUNT_BALANCE` | Equity used for lot sizing when MT5 is absent. |
-| `MAX_RISK_PER_TRADE` | Hard cap on equity risked per idea (default `0.005`). |
+| `MAX_RISK_PER_TRADE` | Hard cap on equity risked per idea (default `0.01`). |
+| `HEARTBEAT_HOURS` | Telegram ops heartbeat interval (default `6`). |
 | `DAILY_LEVEL_BUFFER` | Warn when a level sits inside this fraction of ADR (default `0.20`). |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Signal routing. |
 | `OPENAI_API_KEY` / `OLLAMA_BASE_URL` | LLM reviewer (optional). |
@@ -177,10 +179,15 @@ EURUSD  •  BUY  •  15m
 
 ## Safety model
 
-- **Quarter Kelly sizing.** Base risk is `0.25 * f*`, where
-  `f* = (b*p - q) / b`. If `p < 40%` or the edge is negative, size is zero.
-- **ATR volatility targeting.** Position size is cut to 75% at `1.25x` the
-  20-period average ATR and to 50% at `1.5x`.
+- **Bootstrap risk.** The first 20 resolved trades use a fixed 1% baseline
+  risk. This avoids letting a thin, unproven Kelly estimate size the book.
+- **Quarter Kelly.** After 20 resolved trades, risk is `0.25 * f*`, where
+  `f* = (b*p - q) / b`. Through 50 trades, a Kelly result at or below 0.1%
+  floors at 0.25%. After 50 trades, a non-positive edge sizes to zero.
+- **ATR volatility targeting.** Once Kelly is in control, position size is cut
+  to 75% at `1.25x` the 20-period average ATR and to 50% at `1.5x`.
+- **Six-hour heartbeat.** Telegram receives active scan count, open signals,
+  pending confirmations, and the top rejection reasons every six hours.
 - **Structural stops.** The stop sits beyond the recent M15 order block, sweep
   extreme, or absorption extreme, plus a `1.5 * ATR(14)` buffer. A close back
   through the structural anchor invalidates the pending trade.

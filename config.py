@@ -82,20 +82,26 @@ class RiskConfig:
     """Position-level risk envelope.
 
     Targets are mapped to real liquidity pools, not fixed-R or fixed-pip
-    ladders. The engine keeps every pool that sits beyond the structural stop,
-    assigns TP1..TP3 to the nearest pools, and collapses to a single final pool
-    when a large liquidity run is ahead. The only hard reward rule is
-    TP1 distance > stop distance; otherwise the trade aborts.
+    ladders. The engine keeps every pool that sits at or beyond the structural
+    stop, assigns TP1..TP3 to the nearest pools, and enforces a 1:1 minimum on
+    TP1. Until 20 resolved trades, risk is pinned to the 1% baseline; after
+    that, Quarter Kelly runs with a 0.25% floor through the 50-trade edge
+    window.
     """
 
-    max_risk_per_trade: float = 0.005      # hard cap: 0.5% of equity per idea
+    max_risk_per_trade: float = 0.01       # hard cap: 1.0% of equity per idea
     max_open_positions: int = 3
     atr_period: int = 14
     atr_stop_buffer: float = 1.5           # SL = structure +/- 1.5*ATR
 
-    # --- Quarter Kelly ----------------------------------------------------- #
+    # --- Quarter Kelly bootstrap ------------------------------------------ #
     kelly_fraction: float = 0.25           # quarter Kelly
-    kelly_min_win_rate: float = 0.40       # p below 40% => size 0
+    kelly_min_win_rate: float = 0.40       # p below 40% => no Kelly edge
+    bootstrap_trades: int = 20             # baseline risk until this many closes
+    bootstrap_risk: float = 0.01           # 1% baseline while bootstrapping
+    edge_window_trades: int = 50           # floor Kelly until this many closes
+    kelly_floor_trigger: float = 0.001     # Kelly <= 0.1% triggers the floor
+    kelly_floor: float = 0.0025            # 0.25% floor during the edge window
 
     # --- ATR volatility targeting ----------------------------------------- #
     vol_lookback: int = 20                 # 20-period average ATR
@@ -173,6 +179,7 @@ class Settings:
 
     account_balance: float = 10_000.0
     dry_run: bool = True
+    heartbeat_hours: float = 6.0
     sqlite_path: str = "heavy_tank.db"
     biquote_base_url: str = "https://biquote.io"
 
@@ -213,6 +220,7 @@ def load_settings() -> Settings:
         ),
         account_balance=_env_float("ACCOUNT_BALANCE", 10_000.0),
         dry_run=_env_bool("DRY_RUN", True),
+        heartbeat_hours=_env_float("HEARTBEAT_HOURS", 6.0),
         sqlite_path=_env("SQLITE_PATH", "heavy_tank.db"),
         biquote_base_url=_env("BIQUOTE_BASE_URL", "https://biquote.io"),
         mt5_login=mt5_login,

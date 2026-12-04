@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Iterable
 
 import requests
@@ -200,6 +201,42 @@ def send_trade_signal(
         f"\U0001F680 Want live entries? Join JTECH VIP: {VIP_LINK}",
     ]
 
+    return _post("\n".join(lines))
+
+
+def send_heartbeat(
+    *,
+    active_scans: int,
+    pending: int,
+    open_signals: int,
+    rejections: list[tuple[str, int]] | None = None,
+    window_hours: float = 6.0,
+) -> bool:
+    """Six-hour ops heartbeat: live coverage, queue, and top rejection reasons."""
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        "<b>JTECH OPS HEARTBEAT</b>",
+        "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",
+        f"<b>TIME:</b> <code>{stamp}</code>",
+        f"<b>WINDOW:</b> last {window_hours:.0f}h",
+        f"<b>ACTIVE SCANS:</b> <code>{active_scans}</code> symbols",
+        f"<b>OPEN SIGNALS:</b> <code>{open_signals}</code>",
+        f"<b>PENDING CONFIRMATIONS:</b> <code>{pending}</code>",
+        "",
+        "<b>TOP REJECTION REASONS</b>",
+    ]
+    if rejections:
+        for index, (reason, hits) in enumerate(rejections, start=1):
+            lines.append(
+                f"{index}. <i>{_clean(reason, 100)}</i> \u2014 <b>{hits}</b>"
+            )
+    else:
+        lines.append("<i>No rejections logged in this window.</i>")
+    lines += [
+        "",
+        "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",
+        "<i>Engine alive. Live chain running.</i>",
+    ]
     return _post("\n".join(lines))
 
 

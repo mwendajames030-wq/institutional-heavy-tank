@@ -36,25 +36,25 @@ entry are valid.
 ## Mapping rules
 
 1. Collect every ERL and IRL pool in the trade direction.
-2. Drop any pool at or inside the structural stop distance.
+2. Drop any pool inside the structural stop distance.
 3. De-duplicate pools that sit within `max(0.002% of price, 2% of ATR)`.
 4. Sort the remaining pools by distance from entry.
 5. Assign TP1 to the nearest pool, TP2 to the next, TP3 to the next.
-6. If the final pool is at least `3.0x` farther than the nearest pool and at
-   least four pools exist, collapse to a single TP at the final pool and trail
-   the position instead of forcing a multi-step partial ladder.
+6. If the nearest pool is inside 1:1, check the next pool. If no pool clears
+   1:1, reject the setup. Do not collapse to a distant final pool.
 
 ## Hard validation
 
 There is one hard reward rule:
 
 ```
-TP1 distance > stop distance
+TP1 distance >= stop distance
 ```
 
-If the nearest liquidity pool does not pay more than the risk, the plan aborts.
-No minimum pip count, no 1.8R viability floor, and no ADR target cap is forced.
-ADR is context only and is still shown in the signal.
+If no liquidity pool pays at least 1:1 against the risk, the plan aborts with
+`REJECT: insufficient liquidity target`. No minimum pip count, no 1.8R viability
+floor, and no ADR target cap is forced. ADR is context only and is still shown
+in the signal.
 
 ## Take-profit construction
 
@@ -69,11 +69,11 @@ Partial-exit weights are assigned by target count:
 | TPs | Weights |
 |---:|---|
 | 1 | 100% |
-| 2 | 60% / 40% |
+| 2 | 50% / 50% |
 | 3 | 50% / 30% / 20% |
 
-A four-target signal is only possible for legacy rows; new plans use one to
-three pools.
+TP1 is always a 50% partial for a multi-target plan. A four-target signal is
+only possible for legacy rows; new plans use one to three pools.
 
 ## Trailing-stop contract
 
@@ -83,8 +83,8 @@ The signal is not auto-executed by the tank. The published trailing contract is:
 2. After TP2 fills, trail the stop behind the most recent confirmed M15 swing
    low (long) or swing high (short).
 3. Never move the stop backwards. `trailing_stop()` only tightens.
-4. When the mapper collapses to a single final pool, trail the M15 swing from
-   the first bar so the full position can ride to that pool.
+4. When only one pool qualifies, trail the M15 swing from the first bar so the
+   full position can ride to that pool.
 
 The resolver applies the same contract when grading outcomes, so the adaptive
 engine learns from the trailed exit rather than assuming every runner ends at

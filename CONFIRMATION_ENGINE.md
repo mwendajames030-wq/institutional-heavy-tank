@@ -28,10 +28,10 @@ Inside the scan:
    insert an `OPEN` row in `signals`, mark the pending row `CONFIRMED`.
 5. **Fakeout** — extreme or structural anchor breached: mark `DISCARDED`, record
    a `fakeout` outcome at `-0.5R`, and feed the features to the adaptive engine.
-6. **Grade** — confirmed signals are scored with partial fills: TP1 books its
-   weight and moves the runner to breakeven; after TP2 the runner trails the most
-   recent M15 swing; a single final pool trails from the start. A stop before TP1
-   records the actual stop R, not a blanket `-1.0R`.
+6. **Grade** — confirmed signals are scored with partial fills: TP1 books 50%
+   and moves the runner to breakeven; after TP2 the runner trails the most recent
+   M15 swing; a single-pool plan trails from the start. A stop before TP1 records
+   the actual stop R, not a blanket `-1.0R`.
 
 ## Why the workflow self-dispatches
 

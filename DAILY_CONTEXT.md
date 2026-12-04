@@ -114,9 +114,11 @@ The daily context is the external-liquidity map for targets. `target_mapper.py`
 adds PDH/PDL, PWH/PWL, prior session highs/lows and daily swings to the internal
 swing/OB/FVG pools, then assigns TP1–TP3 by distance from entry.
 
-Every TP must sit beyond the structural stop; TP1 distance must beat the stop
-distance. There is no 100-pip floor and no 1.8R viability floor. ADR remains a
-context line in the message, not a target cap.
+Every TP must sit beyond the structural stop; TP1 distance must be at least
+1:1 against the stop distance. If the nearest pool is inside 1:1, the next pool
+is considered; if none qualify, the plan is rejected as an insufficient
+liquidity target. There is no 100-pip floor and no 1.8R viability floor. ADR
+remains a context line in the message, not a target cap.
 
 A level directly ahead inside `daily_level_buffer × ADR` (default 20%) is logged
 as a warning, not treated as a veto.
