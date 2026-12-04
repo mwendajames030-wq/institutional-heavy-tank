@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -165,13 +166,15 @@ def main() -> int:
     assert features["daily_aligned"] == 1.0
     assert "daily_level_confluence" in features
 
-    # Target engine: daily context still supplies the level; the structural
-    # stop may extend the final target to the 1.8R viability floor.
+    # Liquidity map: daily context supplies ERL targets; TP1 must beat the
+    # structural stop distance and every TP carries its pool name.
     plan = build_trade_plan(setup, _setup_frame(), daily_df=_risk_daily())
     assert plan is not None and validate_plan(plan)
     assert plan.daily_bias == "bullish"
     assert "BULLISH BIAS" in plan.daily_line
-    assert "PDH" in plan.target_label or "Viability" in plan.target_label, plan.target_label
+    labels = [tp.label for tp in plan.take_profits]
+    assert any("Previous Day High" in label or "PDH" in label for label in labels), labels
+    assert plan.rr_to_first > 1.0
     assert plan.target_price >= setup.daily.pdh - 1e-9, plan.target_price
 
     # A daily level sitting directly ahead is context only; it must not veto.
@@ -194,6 +197,10 @@ def main() -> int:
             symbol="EURUSD=X", direction="long", entry=1.0, sl=0.999,
             tps=[1.01, 1.013, 1.016, 1.02], reasoning="verify",
             tp_rrs=[10, 13, 16, 20], tp_pips=[100, 130, 160, 200],
+            tp_labels=[
+                "Asian Session High", "London Session High",
+                "NY Session High", "Previous Day High",
+            ],
             pattern="Absorption + VWAP Bias",
             daily_line=(
                 "BULLISH BIAS | PDH 1.02000 | PDL 0.98000"
@@ -207,6 +214,8 @@ def main() -> int:
     assert "BULLISH BIAS" in captured[0]
     assert "CONFLUENCE:" in captured[0]
     assert "Absorption + VWAP Bias" in captured[0]
+    assert "Asian Session High" in captured[0]
+    assert "TRAIL:" in captured[0]
     assert "Macro Warning: Trading against Daily Bias" in captured[0]
 
     # Pending confirmation carries the daily line into the published signal.
@@ -224,6 +233,10 @@ def main() -> int:
         pid = store.log_pending(
             symbol="EURUSD=X", direction="long", timeframe="15m", entry=1.002,
             stop_loss=0.999, take_profits=[1.008, 1.011, 1.014, 1.017],
+            tp_labels=[
+                "Asian Session High", "London Session High",
+                "NY Session High", "Previous Day High",
+            ],
             tp_rrs=[2, 3, 4, 5], lots=0.1, risk_pct=0.5, score=85, confidence=0.8,
             reasoning="verify", setup_type="Institutional Absorption",
             daily_line="BULLISH BIAS | PDH 1.02000 | PDL 0.98000",
@@ -245,10 +258,12 @@ def main() -> int:
         finally:
             tank_main.send_trade_signal = original_send  # type: ignore[assignment]
         assert captured_kw and captured_kw[0]["daily_line"].startswith("BULLISH BIAS")
+        assert captured_kw[0]["tp_labels"][0] == "Asian Session High"
         stored = store.get_signal(int(store.conn.execute(
             "SELECT id FROM signals ORDER BY id DESC LIMIT 1"
         ).fetchone()[0]))
         assert stored["daily_line"].startswith("BULLISH BIAS")
+        assert json.loads(stored["tp_labels"])[0] == "Asian Session High"
 
     print("VERIFY_DAILY_CONTEXT_OK")
     print(

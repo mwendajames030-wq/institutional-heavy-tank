@@ -28,8 +28,8 @@ extreme holds for five minutes. Live order placement is gated behind
                  │ order_flow │──────────────────────────────────────────────┤
                  └─────┬──────┘                                              │
                        ▼                                                     ▼
-                 ┌────────────┐   ATR stop · daily level / VA / ADR target   │
-                 │risk_manager│   100+ pip TP ladder · 0.5% position sizing    │
+                 ┌────────────┐   ATR structural stop · liquidity TP map    │
+                 │risk_manager│   1-3 liquidity TPs · 0.5% position sizing    │
                  └─────┬──────┘                                              │
                        ▼                                                     ▼
                  ┌──────────────┐  5m retest  ┌─────────────────┐   ┌──────────┐
@@ -52,7 +52,8 @@ extreme holds for five minutes. Live order placement is gated behind
 | `scanner.py` | Absorption + soft VWAP bias + context notes → `Setup`. |
 | `order_flow.py` | BVC delta, CVD, divergence, absorption, iceberg heuristic. |
 | `ai_brain.py` | Optional news/macro/LLM research layer; no longer on the signal path. |
-| `risk_manager.py` | ATR stop, runway, multi-tier TPs, lot sizing → `TradePlan`. |
+| `risk_manager.py` | ATR structural stop, liquidity target map, Quarter Kelly sizing → `TradePlan`. |
+| `target_mapper.py` | ERL/IRL pool discovery and TP assignment (PDH/PDL, sessions, swings, OB, FVG). |
 | `telegram_notifier.py` | Formatted signal dispatch via Bot API (requests only). |
 | `main.py` | Kill-zone gate → scan → risk → pending 5m retest → Telegram → SQLite log. |
 
@@ -89,12 +90,13 @@ and soft VWAP bias are the trigger; the daily layer is location and target
 context only. If it opposes the trade, Telegram carries a macro warning instead
 of blocking the signal.
 
-**Dynamic targets.** Target priority is prior daily/session level, confirmed
-daily swing, value-area extension, then remaining-ADR projection. Every published
-target is at least 100 pips away, capped at 1.5x daily ADR, and the TP ladder is
-built in price space so its R multiples move with the instrument instead of being
-fixed at 1:2 / 1:3 / 1:4. A level directly ahead inside 20% of ADR is logged as
-a warning, not treated as a veto.
+**Liquidity targets.** `target_mapper.py` scans external range liquidity
+(PDH/PDL, PWH/PWL, session highs/lows) and internal range liquidity (swing
+points, order blocks, fair value gaps), sorts pools by distance, and assigns
+TP1–TP3. The only hard reward rule is TP1 distance > stop distance. A large
+run ahead can collapse to one final pool and trail the M15 swing instead of
+forcing a four-step ladder. A level directly ahead inside 20% of ADR is logged
+as a warning, not treated as a veto.
 
 **Online learning.** [River](https://github.com/online-ml/river) provides
 incremental models (`learn_one` / `predict_proba_one`). The `OnlineEdgeModel`
@@ -145,9 +147,7 @@ All knobs live in `config.py` and are overridable via `.env`:
 | `DRY_RUN=true` | Emit signals only, never place live orders (default). |
 | `ACCOUNT_BALANCE` | Equity used for lot sizing when MT5 is absent. |
 | `MAX_RISK_PER_TRADE` | Hard cap on equity risked per idea (default `0.005`). |
-| `MIN_TARGET_PIPS` | First TP / target floor (default `100`). |
-| `MIN_TARGET_RR` | Target viability floor (default `1.8R`). |
-| `DAILY_LEVEL_BUFFER` | Veto a target running into a level inside this fraction of ADR (default `0.20`). |
+| `DAILY_LEVEL_BUFFER` | Warn when a level sits inside this fraction of ADR (default `0.20`). |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Signal routing. |
 | `OPENAI_API_KEY` / `OLLAMA_BASE_URL` | LLM reviewer (optional). |
 
@@ -164,13 +164,13 @@ EURUSD  •  BUY  •  15m
 
 🎯 ENTRY: 1.08420
 🛑 STOP LOSS: 1.08100
-🏁 TARGET: 1.10420  •  200 PIPS
+🏁 TARGET: 1.10420  •  200 PIPS  •  Previous Week High
 
 💰 TAKE PROFITS
-🥇 TP1  1.09420  •  +100 pips  •  1:3.2
-🥈 TP2  1.09753  •  +133 pips  •  1:4.3
-🥉 TP3  1.10087  •  +167 pips  •  1:5.3
-🏆 TP4  1.10420  •  +200 pips  •  1:6.4
+🥇 TP1  1.08950  •  +107 pips  •  1:3.34  •  Asian Session High
+🥈 TP2  1.09680  •  +228 pips  •  1:7.13  •  Previous Day High
+🥉 TP3  1.10420  •  +332 pips  •  1:10.38  •  Previous Week High
+🔄 TRAIL: SL to breakeven after TP1; trail M15 swing after TP2
 ```
 
 ---

@@ -53,8 +53,15 @@ from config import (
 from daily_context import build_daily_context
 from data_feed import get_macro_snapshot, get_ohlcv
 from order_flow import analyse_flow
-from risk_manager import build_trade_plan, pips_between, pip_size, validate_plan
-from scanner import atr, scan_for_absorption, setup_features
+from risk_manager import (
+    build_trade_plan,
+    pips_between,
+    pip_size,
+    tp_weights_for_count,
+    trailing_stop,
+    validate_plan,
+)
+from scanner import atr, find_swings, scan_for_absorption, setup_features
 from telegram_notifier import send_trade_signal
 
 log = logging.getLogger("heavy_tank")
@@ -72,6 +79,7 @@ CREATE TABLE IF NOT EXISTS signals (
     entry        REAL NOT NULL,
     stop_loss    REAL NOT NULL,
     take_profits TEXT NOT NULL,     -- JSON array
+    tp_labels    TEXT,              -- JSON array of liquidity-pool names
     tp1          REAL,
     tp2          REAL,
     tp3          REAL,
@@ -110,6 +118,7 @@ CREATE TABLE IF NOT EXISTS pending_signals (
     entry         REAL NOT NULL,
     stop_loss     REAL NOT NULL,
     take_profits  TEXT NOT NULL,
+    tp_labels     TEXT,
     tp_rrs        TEXT NOT NULL,
     lots          REAL NOT NULL,
     risk_pct      REAL NOT NULL,
@@ -152,6 +161,7 @@ class Store:
         cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(signals)")}
         additions = {
             "features": "TEXT",
+            "tp_labels": "TEXT",
             "tp1": "REAL",
             "tp2": "REAL",
             "tp3": "REAL",
@@ -169,6 +179,8 @@ class Store:
         }
         if "daily_line" not in pending_cols:
             self.conn.execute("ALTER TABLE pending_signals ADD COLUMN daily_line TEXT")
+        if "tp_labels" not in pending_cols:
+            self.conn.execute("ALTER TABLE pending_signals ADD COLUMN tp_labels TEXT")
 
         # Backfill TP columns and status for rows written before this schema.
         rows = self.conn.execute(
@@ -208,14 +220,16 @@ class Store:
         cur = self.conn.execute(
             """INSERT INTO signals
                (ts_utc, symbol, direction, timeframe, entry, stop_loss, take_profits,
-                tp1, tp2, tp3, tp4, setup_type, status,
+                tp_labels, tp1, tp2, tp3, tp4, setup_type, status,
                 lots, risk_pct, score, confidence, reasoning, daily_line,
                 dry_run, features)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 kw["symbol"], kw["direction"], kw["timeframe"], kw["entry"],
-                kw["stop_loss"], json.dumps(tps), *padded,
+                kw["stop_loss"], json.dumps(tps),
+                json.dumps(kw.get("tp_labels") or []),
+                *padded,
                 kw.get("setup_type") or "SMC", "OPEN",
                 kw["lots"], kw["risk_pct"], kw["score"], kw["confidence"],
                 kw["reasoning"], kw.get("daily_line") or "",
@@ -231,14 +245,15 @@ class Store:
         cur = self.conn.execute(
             """INSERT INTO pending_signals
                (ts_utc, symbol, direction, timeframe, entry, stop_loss,
-                take_profits, tp_rrs, lots, risk_pct, score, confidence,
+                take_profits, tp_labels, tp_rrs, lots, risk_pct, score, confidence,
                 reasoning, daily_line, setup_type, features, extreme,
                 trigger_price, session_label, insight, status)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'PENDING')""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'PENDING')""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 kw["symbol"], kw["direction"], kw["timeframe"], kw["entry"],
                 kw["stop_loss"], json.dumps(kw["take_profits"]),
+                json.dumps(kw.get("tp_labels") or []),
                 json.dumps(kw["tp_rrs"]), kw["lots"], kw["risk_pct"],
                 kw["score"], kw["confidence"], kw["reasoning"],
                 kw.get("daily_line") or "",
@@ -428,15 +443,12 @@ def resolve_open_signals(
             continue
         tp_rrs = [abs(tp - entry) / stop_dist for tp in tp_prices]
 
-        # Partial-fill grading: TP1 pays its weight, then the runner's stop
-        # moves to breakeven. That is the only honest way to score a 100+ pip
-        # ladder without pretending the first partial is the whole trade.
-        base_weights = (0.35, 0.30, 0.20, 0.15)
-        weights = list(base_weights[: len(tp_prices)])
-        if len(weights) < len(tp_prices):
-            weights += [1.0] * (len(tp_prices) - len(weights))
-        weight_total = sum(weights)
-        weights = [w / weight_total for w in weights] if weight_total > 0 else []
+        # Partial-fill grading: each mapped pool pays its weight. After TP1 the
+        # runner is risk-free. After TP2 it trails behind the most recent M15
+        # swing. A single final pool is trailed from the start.
+        weights = tp_weights_for_count(len(tp_prices))
+        if not weights:
+            continue
 
         outcome: str | None = None
         r_multiple = 0.0
@@ -444,9 +456,10 @@ def resolve_open_signals(
         realised = 0.0
         active_stop = sl
         runner_at_breakeven = False
+        single_target_trail = len(tp_prices) == 1
         note = ""
 
-        for bar in bars.itertuples():
+        for bar_index, bar in enumerate(bars.itertuples()):
             high = float(bar.high)
             low = float(bar.low)
 
@@ -460,13 +473,37 @@ def resolve_open_signals(
                 hit_levels = [i for i in range(tp_hit, len(tp_prices)) if low <= tp_prices[i]]
 
             if stopped:
+                runner_r = (
+                    (active_stop - entry) / stop_dist
+                    if is_long
+                    else (entry - active_stop) / stop_dist
+                )
                 if tp_hit == 0:
-                    outcome, r_multiple = "loss", -1.0
-                    note = "stopped before TP1"
+                    r_multiple = runner_r
+                    if r_multiple > 0.05:
+                        outcome = "win"
+                    elif r_multiple < -0.05:
+                        outcome = "loss"
+                    else:
+                        outcome = "breakeven"
+                    note = (
+                        "trailing stop hit before final pool"
+                        if single_target_trail
+                        else "stopped before TP1"
+                    )
                 else:
-                    outcome = "win" if realised > 0.05 else "breakeven"
-                    r_multiple = realised
-                    note = "runner stopped at breakeven"
+                    remaining = max(0.0, 1.0 - sum(weights[:tp_hit]))
+                    r_multiple = realised + remaining * runner_r
+                    outcome = (
+                        "win" if r_multiple > 0.05
+                        else "breakeven" if abs(r_multiple) <= 0.05
+                        else "loss"
+                    )
+                    note = (
+                        "runner stopped at trailed M15 swing"
+                        if tp_hit >= 2
+                        else "runner stopped at breakeven"
+                    )
                 break
 
             if hit_levels:
@@ -478,8 +515,20 @@ def resolve_open_signals(
                     runner_at_breakeven = True
                 if tp_hit >= len(tp_prices):
                     outcome, r_multiple = "win", realised
-                    note = "all take-profits filled"
+                    note = "all liquidity pools filled"
                     break
+
+            # Trail only after TP2 for a normal ladder, or from the first bar
+            # for a single final liquidity pool. Never use future bars.
+            if (single_target_trail or tp_hit >= 2) and bar_index < len(bars) - 1:
+                prefix = bars.iloc[: bar_index + 1]
+                swings = find_swings(prefix, 2)
+                wanted = "low" if is_long else "high"
+                picked = [s for s in swings if s.kind == wanted]
+                if picked:
+                    active_stop = trailing_stop(
+                        active_stop, float(picked[-1].price), is_long
+                    )
 
         if outcome is None:
             continue
@@ -505,7 +554,7 @@ def resolve_open_signals(
             signal_id=int(row["id"]),
             notes=(
                 f"auto-resolved from {len(bars)} bars after signal; "
-                f"partials={tp_hit}/4; {note}"
+                f"partials={tp_hit}/{len(tp_prices)}; {note}"
             ),
         )
         resolved += 1
@@ -628,6 +677,7 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
     try:
         tps = [float(x) for x in json.loads(row["take_profits"] or "[]")]
         rrs = [float(x) for x in json.loads(row["tp_rrs"] or "[]")]
+        labels = [str(x) for x in json.loads(row["tp_labels"] or "[]")]
     except (TypeError, ValueError):
         store.resolve_pending(int(row["id"]), "DISCARDED", "invalid TP payload")
         return "discarded"
@@ -642,6 +692,7 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
         reasoning=row["reasoning"],
         tp_rrs=rrs,
         tp_pips=[pips_between(row["symbol"], entry, tp) for tp in tps],
+        tp_labels=labels,
         lots=float(row["lots"]),
         risk_pct=float(row["risk_pct"]),
         score=int(row["score"]),
@@ -660,6 +711,7 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
         entry=float(row["entry"]),
         stop_loss=float(row["stop_loss"]),
         take_profits=tps,
+        tp_labels=labels,
         lots=float(row["lots"]),
         risk_pct=float(row["risk_pct"]),
         score=int(row["score"]),
@@ -787,7 +839,8 @@ def _institutional_insight(setup, plan, macro: dict[str, float]) -> str:
         f"Aggressive {side} absorbed at {setup.absorption.extreme:.5f}. "
         f"{daily}{sweep}"
         f"VWAP at {setup.vwap:.5f} confirms {bias} bias. "
-        f"Target is {plan.target_label} at {plan.target_price:.5f} "
+        f"TP1 is {plan.take_profits[0].label} at {plan.take_profits[0].price:.5f}; "
+        f"final pool is {plan.target_label} at {plan.target_price:.5f} "
         f"({plan.target_pips:.0f} pips / {plan.runway_rr:.1f}R). "
         f"Daily ADR {plan.adr_pips:.0f} pips. "
         f"DXY {dxy:+.2f}% | US10Y {yld:+.2f}%."
@@ -904,6 +957,7 @@ def scan_for_new_setups(
                 entry=plan.entry,
                 stop_loss=plan.stop_loss,
                 take_profits=[tp.price for tp in plan.take_profits],
+                tp_labels=[tp.label for tp in plan.take_profits],
                 tp_rrs=[tp.rr for tp in plan.take_profits],
                 lots=plan.lots,
                 risk_pct=plan.risk_pct,
@@ -966,29 +1020,44 @@ def send_test_signal(cfg: Settings, store: Store) -> bool:
     pip = pip_size(symbol)
     distance = max(1.2 * atr_val, entry * 0.0006)
     sl = entry - distance
-    tp1_distance = max(cfg.risk.min_target_pips * pip, distance)
-    target_distance = max(cfg.risk.min_target_pips * pip, 3.0 * atr_val)
-    target_distance = max(target_distance, tp1_distance * 1.30)
-    gap = (target_distance - tp1_distance) / 3.0
-    tp_distances = [
-        tp1_distance,
-        tp1_distance + gap,
-        tp1_distance + 2 * gap,
-        target_distance,
-    ]
-    tps = [entry + dist for dist in tp_distances]
-    ratios = [round(dist / distance, 2) for dist in tp_distances]
-    tp_pips = [dist / pip for dist in tp_distances]
 
     daily_df = get_ohlcv(symbol, "1d", 180)
     daily = build_daily_context(symbol, df, daily_df)
     daily_line = daily.telegram_line() if daily else ""
 
+    pools: list[tuple[float, str]] = []
+    if daily is not None:
+        for price, label in (
+            (daily.pdh, "Previous Day High"),
+            (daily.pwh, "Previous Week High"),
+            (daily.asia_high, "Asian Session High"),
+            (daily.london_high, "London Session High"),
+            (daily.ny_high, "NY Session High"),
+        ):
+            if float(price or 0.0) > entry + distance:
+                pools.append((float(price), label))
+    if not pools:
+        pools = [
+            (entry + 1.5 * distance, "Liquidity Projection"),
+            (entry + 2.5 * distance, "Liquidity Projection"),
+            (entry + 4.0 * distance, "Liquidity Projection"),
+        ]
+    unique: dict[float, str] = {}
+    for price, label in sorted(pools, key=lambda item: item[0]):
+        unique.setdefault(round(price, 5), label)
+    selected = list(unique.items())[:3]
+    tps = [price for price, _ in selected]
+    labels = [label for _, label in selected]
+    ratios = [round((price - entry) / distance, 2) for price in tps]
+    tp_pips = [(price - entry) / pip for price in tps]
+    target_distance = tps[-1] - entry
+
     macro = get_macro_snapshot()
     dxy = float(macro.get("DXY_pct", 0.0))
     yields = float(macro.get("US10Y_pct", 0.0))
     insight = (
-        f"Dynamic target {target_distance / pip:.0f} pips at {entry + target_distance:.5f}. "
+        f"Liquidity target {labels[-1]} at {tps[-1]:.5f} "
+        f"({target_distance / pip:.0f} pips). "
         f"DXY {dxy:+.2f}% | US10Y {yields:+.2f}% - live engine preview broadcast."
     )
 
@@ -1001,6 +1070,7 @@ def send_test_signal(cfg: Settings, store: Store) -> bool:
         reasoning="JTECH premium format preview - live engine online.",
         tp_rrs=ratios,
         tp_pips=tp_pips,
+        tp_labels=labels,
         lots=0.10,
         risk_pct=cfg.risk.max_risk_per_trade * 100,
         score=90,

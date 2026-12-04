@@ -44,10 +44,11 @@ VAH/VAL are one of three profit references, not the whole target model:
   has already accepted outside value.
 - **ADR projection** — a fraction of the remaining daily average true range.
 
-The chosen target must be at least 100 pips away (asset-adjusted), no further
-than 1.5x daily ADR, and at least 1.8R. TP1 is the first 100-pip shelf; TP2-TP4
-divide the remaining target evenly. R multiples are derived from that geometry,
-never hard-coded to 1:2 / 1:3 / 1:4.
+The chosen target is the nearest real liquidity pool beyond the structural stop,
+not a forced round-R level. `target_mapper.py` ranks PDH/PDL, PWH/PWL, session
+highs/lows, swing points, order blocks and fair value gaps by distance, then
+assigns TP1–TP3 to the nearest pools. TP1 must pay more than the stop distance or
+the trade aborts. A large run ahead can collapse to one final pool and trail.
 
 ## 4. Options flow as an FX leading indicator
 
@@ -88,8 +89,8 @@ alone is noise. What survives is **location + reaction**:
 - The prior day POC/VAH/VAL and prior VWAP define the accepted value area.
 - A close back inside a swept prior high/low is a failed auction; a close
   outside and a held first pullback is acceptance.
-- ADR20 caps how far a target can honestly project; a 100-pip ladder has to fit
-  inside the remaining daily range.
+- ADR20 is context for how much range is left; it no longer caps the target or
+  forces a 100-pip ladder.
 
 The live 15m absorption plus soft VWAP bias remains the trigger. The daily layer
 changes location, confidence, target selection, and the Telegram message. It

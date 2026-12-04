@@ -1,4 +1,4 @@
-"""Isolated verification of the scanner, dynamic 100+ pip target engine and partial-fill resolver."""
+"""Isolated verification of the scanner, liquidity target map and resolver."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from adaptive import AdaptiveEngine
 from config import RiskConfig
 from main import Store, _confirm_pending_row, resolve_open_signals
 from risk_manager import (
-    MIN_TARGET_RR,
     _structural_stop,
     build_trade_plan,
     floor_lots,
@@ -103,10 +102,11 @@ def main() -> int:
 
     plan = build_trade_plan(setup, df, daily_df=_daily())
     assert plan is not None and validate_plan(plan)
-    assert plan.runway_rr >= MIN_TARGET_RR
-    assert plan.target_pips >= 100.0 - 1e-6
-    assert all(tp.pips >= 100.0 - 1e-6 for tp in plan.take_profits)
-    assert len({round(tp.rr, 2) for tp in plan.take_profits}) == 4, "TP ladder is fixed-R"
+    assert 1 <= len(plan.take_profits) <= 3, "liquidity map must not force a 4-tier ladder"
+    assert plan.rr_to_first > 1.0, "TP1 must beat the stop distance"
+    assert plan.runway_rr + 0.01 >= plan.rr_to_first
+    assert all(tp.label for tp in plan.take_profits), "every TP needs a liquidity label"
+    assert all(tp.pips > 0 for tp in plan.take_profits)
     assert plan.kelly_quarter > 0 and 0 < plan.risk_fraction <= 0.005
     assert plan.vol_mult in (0.50, 0.75, 1.00)
 
@@ -130,7 +130,7 @@ def main() -> int:
     thin["open"] = 1.0007
     thin["high"] = 1.0010
     thin["low"] = 1.0006
-    assert build_trade_plan(setup, df, daily_df=thin) is None, "thin VP target must abort"
+    assert build_trade_plan(setup, df, daily_df=thin) is None, "no liquidity beyond stop must abort"
 
     # Exact-R resolver: the touched level must record its own R, not a flat +1.
     with tempfile.TemporaryDirectory() as tmp:
@@ -157,11 +157,65 @@ def main() -> int:
         row = store.get_signal(sig_id)
         assert row["outcome"] == "win", dict(row)
         outcome = store.all_outcomes()[-1]
-        # TP1 pays 35% of 5R, then the runner is stopped at breakeven.
-        assert abs(float(outcome["r_multiple"]) - 1.75) < 1e-6, dict(outcome)
+        # TP1 pays 40% of 5R, then the runner is stopped at breakeven.
+        assert abs(float(outcome["r_multiple"]) - 2.0) < 1e-6, dict(outcome)
         assert engine.updates == 1
 
-    # Pending confirmation: 5m retest held -> CONFIRMED; extreme breach -> fakeout.
+    # Trailing stop: after TP2 the runner follows the most recent M15 swing low
+    # instead of sitting at break-even. A later wick through that swing books the
+    # trailed runner R, not a flat partials-only result.
+    with tempfile.TemporaryDirectory() as tmp:
+        tstore = Store(str(Path(tmp) / "trail.db"))
+        tengine = AdaptiveEngine(path=Path(tmp) / "trail.pkl")
+        tidx = pd.date_range(
+            end=pd.Timestamp.now(tz="UTC").floor("15min"), periods=6, freq="15min", tz="UTC"
+        )
+        trail_bars = pd.DataFrame(
+            {
+                "open": [1.0, 1.035, 1.03, 1.025, 1.05, 1.05],
+                "high": [1.041, 1.045, 1.04, 1.055, 1.058, 1.052],
+                "low": [1.02, 1.018, 1.015, 1.018, 1.025, 1.012],
+                "close": [1.035, 1.03, 1.025, 1.05, 1.05, 1.03],
+                "volume": 100.0,
+            },
+            index=tidx,
+        )
+        tid = tstore.log_signal(
+            symbol="EURUSD=X", direction="long", timeframe="15m", entry=1.0,
+            stop_loss=0.99, take_profits=[1.02, 1.04, 1.06], lots=0.1,
+            risk_pct=0.5, score=80, confidence=0.8, reasoning="verify trail",
+            setup_type="Institutional Absorption", dry_run=True, features={"score": 0.8},
+        )
+        tstart = (tidx[0] - pd.Timedelta(minutes=1)).isoformat()
+        tstore.conn.execute("UPDATE signals SET ts_utc=? WHERE id=?", (tstart, tid))
+        tstore.conn.commit()
+        assert resolve_open_signals(tstore, tengine, "EURUSD=X", trail_bars, "15m") == 1
+        trail_out = tstore.all_outcomes()[-1]
+        # 50% * 2R + 30% * 4R + 20% * trailed 1.5R = 2.50R
+        assert abs(float(trail_out["r_multiple"]) - 2.50) < 1e-6, dict(trail_out)
+        assert "trailed M15 swing" in trail_out["notes"], dict(trail_out)
+        tstore.close()
+
+    # Single final liquidity pool: no partial ladder. The full position trails
+    # the M15 swing from the first bar and exits at the trailed stop.
+    with tempfile.TemporaryDirectory() as tmp:
+        sstore = Store(str(Path(tmp) / "single.db"))
+        sengine = AdaptiveEngine(path=Path(tmp) / "single.pkl")
+        sid = sstore.log_signal(
+            symbol="EURUSD=X", direction="long", timeframe="15m", entry=1.0,
+            stop_loss=0.99, take_profits=[1.06], lots=0.1,
+            risk_pct=0.5, score=80, confidence=0.8, reasoning="verify single",
+            setup_type="Institutional Absorption", dry_run=True, features={"score": 0.8},
+        )
+        sstore.conn.execute("UPDATE signals SET ts_utc=?", (tstart,))
+        sstore.conn.commit()
+        assert resolve_open_signals(sstore, sengine, "EURUSD=X", trail_bars, "15m") == 1
+        single_out = sstore.all_outcomes()[-1]
+        assert single_out["outcome"] == "win", dict(single_out)
+        assert abs(float(single_out["r_multiple"]) - 1.50) < 1e-6, dict(single_out)
+        assert "trailing stop hit" in single_out["notes"], dict(single_out)
+        sstore.close()
+
     with tempfile.TemporaryDirectory() as tmp:
         pstore = Store(str(Path(tmp) / "p.db"))
         pengine = AdaptiveEngine(path=Path(tmp) / "p.pkl")
@@ -268,7 +322,8 @@ def main() -> int:
     print("VERIFY_INSTITUTIONAL_OK")
     print(
         f"absorption_z={ab.volume_z:.2f} range_ratio={ab.range_ratio:.2f} "
-        f"target={plan.target_label} {plan.target_pips:.0f}pips {plan.runway_rr:.2f}R "
+        f"final={plan.target_label} {plan.target_pips:.0f}pips {plan.runway_rr:.2f}R "
+        f"tp_labels={[tp.label for tp in plan.take_profits]} "
         f"tp_rrs={[tp.rr for tp in plan.take_profits]}"
     )
     return 0

@@ -17,7 +17,15 @@ Sizing is Quarter Kelly with ATR volatility targeting:
 If p < 40% or f* <= 0, size goes to zero. If current ATR is 1.5x its 20-period
 average, size is halved; at 1.25x it is cut to 75%.
 
-Targets remain volatility-first and at least 100 pips away (asset-adjusted).
+Targets are liquidity-mapped, not fixed-R. The engine scans external range
+liquidity (PDH/PDL, PWH/PWL, session highs/lows) and internal range liquidity
+(recent swing points, order blocks, fair value gaps), then assigns TP1..TP3 to
+the nearest pools in trade direction. A large run ahead can collapse to a single
+final pool so the position can be trailed instead of force-sliced.
+
+The only hard reward rule is TP1 distance > stop distance. If structure does not
+pay more than the risk, the trade aborts.
+
 Contract sizes are broker conventions, not opinions:
     * FX majors      : 100,000 base units  => $10 per pip per standard lot.
     * JPY pairs      : pip = 0.01.
@@ -33,14 +41,19 @@ from dataclasses import dataclass
 import pandas as pd
 
 from config import RiskConfig, settings
-from scanner import Setup, atr, find_swings, volume_profile
+from scanner import Setup, atr, volume_profile
+from target_mapper import select_liquidity_targets, map_liquidity_targets
 
 log = logging.getLogger("heavy_tank.risk")
 
-# Viability floor. This is not a TP ladder; it simply rejects plans where the
-# dynamic target cannot pay for the stop distance.
-MIN_TARGET_RR = 1.8
-DEFAULT_TP_WEIGHTS = (0.35, 0.30, 0.20, 0.15)
+# Partial-exit weights, not earned-R multiples. The R values themselves come
+# from the liquidity map. One target keeps the full position open for trailing.
+LIQUIDITY_TP_WEIGHTS = {
+    1: (1.0,),
+    2: (0.60, 0.40),
+    3: (0.50, 0.30, 0.20),
+    4: (0.40, 0.30, 0.20, 0.10),
+}
 
 
 @dataclass
@@ -49,6 +62,7 @@ class TakeProfit:
     price: float
     weight: float
     pips: float = 0.0
+    label: str = ""
 
 
 @dataclass
@@ -131,7 +145,7 @@ def _pip(symbol: str) -> float:
 
     FX majors use 0.0001; JPY crosses 0.01; gold 0.1; silver 0.01. Crypto and
     index CFDs do not have a universal pip, so one price point is treated as a
-    pip. That keeps the 100-pip floor meaningful without pretending BTC has a
+    pip. That keeps price distances meaningful without pretending BTC has a
     fractional-pip convention.
     """
     s = _base(symbol)
@@ -174,76 +188,23 @@ def _daily_adr(daily: pd.DataFrame, period: int) -> float:
     return value if math.isfinite(value) and value > 0 else 0.0
 
 
-def _structure_target(
-    daily: pd.DataFrame,
-    entry: float,
-    long: bool,
-    min_dist: float,
-    max_dist: float,
-    lookback: int,
-) -> tuple[float | None, str]:
-    """Nearest confirmed daily swing that clears the 100-pip floor."""
-    if daily is None or daily.empty or len(daily) < lookback * 2 + 2:
-        return None, ""
-    swings = find_swings(daily, lookback)
-    kind = "high" if long else "low"
-    levels = sorted(
-        {float(s.price) for s in swings if s.kind == kind},
-        key=lambda level: abs(level - entry),
-    )
-    for level in levels:
-        dist = (level - entry) if long else (entry - level)
-        if min_dist <= dist <= max_dist:
-            return level, "Daily Swing High" if long else "Daily Swing Low"
-    return None, ""
-
-
-def _value_area_target(
-    entry: float,
-    vp,
-    long: bool,
-    min_dist: float,
-    max_dist: float,
-) -> tuple[float | None, str]:
-    """VAH/VAL, extended by one value-area width after acceptance outside it."""
-    width = max(float(vp.vah) - float(vp.val), 0.0)
-    if width <= 0:
-        return None, ""
-    if long:
-        level = float(vp.vah) if entry < float(vp.vah) else float(vp.vah) + width
-    else:
-        level = float(vp.val) if entry > float(vp.val) else float(vp.val) - width
-    dist = (level - entry) if long else (entry - level)
-    if min_dist <= dist <= max_dist:
-        return level, "Value Area Extension"
-    return None, ""
-
-
-def _context_target(
-    ctx,
-    entry: float,
-    direction: str,
-    min_dist: float,
-    max_dist: float,
-) -> tuple[float | None, str]:
-    """Nearest prior-day / prior-session level that clears the pip floor."""
-    if ctx is None:
-        return None, ""
-    picked = ctx.context_target(entry, direction, min_dist, max_dist)
-    if picked is None:
-        return None, ""
-    price, label = picked
-    return price, label
-
-
-def _normalise_weights(weights: tuple[float, ...], count: int) -> list[float]:
-    raw = list(weights[:count])
+def tp_weights_for_count(count: int) -> list[float]:
+    """Return normalized partial-exit weights for 1-4 mapped liquidity targets."""
+    if count <= 0:
+        return []
+    raw = list(LIQUIDITY_TP_WEIGHTS.get(count, LIQUIDITY_TP_WEIGHTS[4]))
     if len(raw) < count:
         raw += [1.0] * (count - len(raw))
+    raw = raw[:count]
     total = sum(raw)
-    if total <= 0:
-        return [1.0 / count] * count
-    return [w / total for w in raw]
+    return [w / total for w in raw] if total > 0 else [1.0 / count] * count
+
+
+def trailing_stop(current_stop: float, swing_price: float, long: bool) -> float:
+    """Move the stop only in the trade's favour, never loosening it."""
+    if not math.isfinite(swing_price) or swing_price <= 0:
+        return current_stop
+    return max(current_stop, swing_price) if long else min(current_stop, swing_price)
 
 
 def quarter_kelly(
@@ -358,9 +319,9 @@ def build_trade_plan(
 
         stop   = recent M15 order block / sweep extreme +/- 1.5*ATR
         size   = Quarter Kelly, capped, then ATR volatility-targeted
-        target = max(100 pips, structure / value-area / ADR projection)
-        TPs    = fractions of the dynamic target, not fixed R multiples
-        abort  = target below 100 pips, below 1.8R, or beyond 1.5x ADR
+        target = nearest external/internal liquidity pools in trade direction
+        TPs    = 1-3 real pools, no forced R ladder
+        abort  = no pool pays more than the stop distance
     """
     cfg = cfg or settings.risk
     balance = balance or settings.account_balance
@@ -397,15 +358,6 @@ def build_trade_plan(
         return None
 
     pip = _pip(setup.symbol)
-    min_dist = cfg.min_target_pips * pip
-    max_dist = cfg.max_target_adr * adr_val
-    if max_dist < min_dist:
-        log.info(
-            "%s: %.0f-pip floor exceeds %.0f-pip ADR cap - aborting",
-            setup.symbol, cfg.min_target_pips, max_dist / pip,
-        )
-        return None
-
     try:
         day_open = float(daily["open"].iloc[-1])
     except (KeyError, IndexError, TypeError, ValueError):
@@ -427,119 +379,56 @@ def build_trade_plan(
                 setup.symbol, opp_label, opp_price, opp_dist / pip,
             )
 
-    context_level, context_label = _context_target(
-        ctx, setup.entry, setup.direction, min_dist, max_dist
+    # ---- Liquidity map -------------------------------------------------- #
+    candidates = map_liquidity_targets(
+        setup,
+        df,
+        daily_df=daily,
+        entry=setup.entry,
+        stop_distance=stop_distance,
+        atr_series=atr_series,
     )
-    structure_level, structure_label = _structure_target(
-        daily, setup.entry, long, min_dist, max_dist, cfg.structure_lookback
-    )
-    vp_level, vp_label = _value_area_target(
-        setup.entry, vp, long, min_dist, max_dist
-    )
-
-    if context_level is not None:
-        target = context_level
-        target_label = context_label
-    elif structure_level is not None:
-        target = structure_level
-        target_label = structure_label
-    elif vp_level is not None:
-        target = vp_level
-        target_label = vp_label
-    else:
-        preferred = max(min_dist, min(cfg.target_adr_fraction * remaining_adr, max_dist))
-        target = setup.entry + preferred if long else setup.entry - preferred
-        target_label = "ADR Projection"
-
-    target_dist = (target - setup.entry) if long else (setup.entry - target)
-    target_source = target_label
-
-    if target_dist < min_dist:
-        target_dist = min_dist
-        target = setup.entry + target_dist if long else setup.entry - target_dist
-        target_source = f"{cfg.min_target_pips:.0f}-Pip Floor"
-    elif target_dist > max_dist:
-        target_dist = max_dist
-        target = setup.entry + target_dist if long else setup.entry - target_dist
-        target_source = "ADR Cap"
-    # A 100-pip TP1 needs room above it for TP2-TP4. If the selected target
-    # lands too close to the floor, extend it to 1.3x the floor when ADR allows.
-    min_ladder_dist = cfg.min_target_pips * pip * 1.30
-    if target_dist < min_ladder_dist:
-        if max_dist + 1e-12 < min_ladder_dist:
-            log.info(
-                "%s: ADR cap %.0f pips cannot fit a 100+ pip ladder - aborting",
-                setup.symbol, max_dist / pip,
-            )
-            return None
-        target_dist = min_ladder_dist
-        target = setup.entry + target_dist if long else setup.entry - target_dist
-        target_source = "100+ Pip Ladder"
-    target_label = target_source
-
-    # A structural stop can be wider than the old absorption stop. Keep the
-    # 1.8R viability floor by extending the target in the same direction when
-    # the ADR cap allows it; otherwise the setup is genuinely too compressed.
-    min_rr_dist = cfg.min_target_rr * stop_distance
-    if target_dist < min_rr_dist:
-        if min_rr_dist > max_dist + 1e-12:
-            log.info(
-                "%s: structural stop needs %.1fR but ADR cap is only %.0f pips - aborting",
-                setup.symbol, cfg.min_target_rr, max_dist / pip,
-            )
-            return None
-        target_dist = min_rr_dist
-        target = setup.entry + target_dist if long else setup.entry - target_dist
-        target_source = f"{cfg.min_target_rr:.1f}R Viability"
-        target_label = target_source
-
-    target_pips = target_dist / pip
-    if target_pips + 1e-6 < cfg.min_target_pips:
+    selected = select_liquidity_targets(candidates)
+    if not selected:
         log.info(
-            "%s: target %.0f pips below %.0f-pip floor - aborting",
-            setup.symbol, target_pips, cfg.min_target_pips,
+            "%s: LIQUIDITY ABORT | no ERL/IRL pool beyond %.1fR (%.0f pips)",
+            setup.symbol, 1.0, stop_distance / pip,
+        )
+        return None
+    if selected[0].rr <= 1.0 + 1e-9:
+        log.info(
+            "%s: LIQUIDITY ABORT | TP1 %.2fR does not beat stop distance",
+            setup.symbol, selected[0].rr,
         )
         return None
 
-    target_rr = target_dist / stop_distance
-    if target_rr < cfg.min_target_rr:
-        log.info(
-            "%s: dynamic target %.2fR below %.1fR viability floor - aborting",
-            setup.symbol, target_rr, cfg.min_target_rr,
-        )
-        return None
-
-    # Build a 100+ pip ladder in price space. TP1 is the first 100-pip shelf
-    # (or 1R, if risk is wider than the pip floor); TP2-TP4 divide the rest of
-    # the dynamic target evenly. No fixed 1:2 / 1:3 multiples are used.
-    tp1_dist = max(cfg.min_target_pips * pip, stop_distance)
-    min_gap = max(5.0 * pip, 0.05 * target_dist)
-    if target_dist < tp1_dist + 3 * min_gap:
-        log.info(
-            "%s: target %.0f pips too compressed for a 100+ pip ladder - aborting",
-            setup.symbol, target_dist / pip,
-        )
-        return None
-
-    gap = (target_dist - tp1_dist) / 3.0
-    distances = [tp1_dist, tp1_dist + gap, tp1_dist + 2 * gap, target_dist]
-
-    weights = _normalise_weights(cfg.tp_weights, 4)
+    weights = tp_weights_for_count(len(selected))
     tps: list[TakeProfit] = []
-    for dist, weight in zip(distances, weights):
-        price = setup.entry + dist if long else setup.entry - dist
+    for target, weight in zip(selected, weights):
         tps.append(
             TakeProfit(
-                rr=round(dist / stop_distance, 2),
-                price=price,
+                rr=round(target.rr, 3),
+                price=round(target.price, 5),
                 weight=weight,
-                pips=round(dist / pip, 1),
+                pips=round(target.distance / pip, 1),
+                label=target.label,
             )
         )
 
-    if tps[-1].pips + 1e-6 < cfg.min_target_pips:
-        log.info("%s: TP ladder does not reach %.0f pips - aborting", setup.symbol, cfg.min_target_pips)
-        return None
+    final = selected[-1]
+    target = final.price
+    target_dist = final.distance
+    target_pips = target_dist / pip
+    target_rr = final.rr
+    target_label = final.label
+    target_source = "Liquidity Map"
+    log.info(
+        "%s: LIQUIDITY MAP | pools=%d | TP1 %s %.5f (%.2fR / %.0f pips) | "
+        "final %s %.5f (%.2fR / %.0f pips)%s",
+        setup.symbol, len(candidates), tps[0].label, tps[0].price, tps[0].rr,
+        tps[0].pips, tps[-1].label, tps[-1].price, tps[-1].rr, tps[-1].pips,
+        " | single-pool trail" if len(tps) == 1 else "",
+    )
 
     p_input = float(win_rate) if win_rate is not None else float(setup.confidence or 0.55)
     kelly_p, kelly_f, kelly_quarter = quarter_kelly(
@@ -637,24 +526,13 @@ def validate_plan(plan: TradePlan, cfg: RiskConfig | None = None) -> bool:
     if plan.risk_pct > cfg.max_risk_per_trade * 100 * 1.01:
         log.warning("%s rejected: risk %.2f%% exceeds cap", plan.symbol, plan.risk_pct)
         return False
-    if plan.rr_to_first < cfg.min_rr:
-        log.warning(
-            "%s rejected: first TP %.2fR < %.2fR", plan.symbol, plan.rr_to_first, cfg.min_rr
-        )
+    if not plan.take_profits:
+        log.warning("%s rejected: no liquidity take-profit mapped", plan.symbol)
         return False
-    if len(plan.take_profits) < 4:
-        log.warning("%s rejected: incomplete TP ladder", plan.symbol)
-        return False
-    if plan.runway_rr < cfg.min_target_rr:
+    if plan.rr_to_first <= 1.0 + 1e-9:
         log.warning(
-            "%s rejected: dynamic target %.2fR below %.1fR",
-            plan.symbol, plan.runway_rr, cfg.min_target_rr,
-        )
-        return False
-    if plan.target_pips + 1e-6 < cfg.min_target_pips:
-        log.warning(
-            "%s rejected: target %.0f pips below %.0f-pip floor",
-            plan.symbol, plan.target_pips, cfg.min_target_pips,
+            "%s rejected: TP1 %.2fR does not beat the stop distance", plan.symbol,
+            plan.rr_to_first,
         )
         return False
     if plan.lots <= 0:

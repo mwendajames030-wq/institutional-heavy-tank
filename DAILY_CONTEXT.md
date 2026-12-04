@@ -7,7 +7,7 @@ session starts:
 1. Where did yesterday close inside its own range?
 2. Which prior levels are still unmitigated?
 3. Is the completed daily candle bullish, bearish, or a failed sweep?
-4. Where is the next 100+ pip shelf worth targeting?
+4. Which liquidity pool is the next realistic draw?
 
 Only the last **closed** daily candle is used. The current incomplete daily bar
 is dropped, so the same code works in live and replay.
@@ -44,8 +44,8 @@ The daily frame is filtered with the same rule.
 - **Sweep state:** prior-week sweep or today's PDH/PDL sweep / breakout.
 - **Gap state:** today's first open relative to PDH / PDL.
 - **Level map:** de-duplicated `DailyLevel(price, label)` list.
-- **Next target:** `context_target()` returns the nearest level that clears the
-  100-pip floor and the ADR cap.
+- **Next target:** `target_mapper.py` merges daily levels with IRL swings, OBs
+  and FVGs, then assigns the nearest pools beyond the structural stop.
 
 ---
 
@@ -110,20 +110,16 @@ confirmation.
 
 ### Risk manager
 
-Target priority is now:
+The daily context is the external-liquidity map for targets. `target_mapper.py`
+adds PDH/PDL, PWH/PWL, prior session highs/lows and daily swings to the internal
+swing/OB/FVG pools, then assigns TP1–TP3 by distance from entry.
 
-1. Nearest eligible `DailyContext` level.
-2. Nearest confirmed daily swing.
-3. Value-area extension.
-4. Remaining-ADR projection.
+Every TP must sit beyond the structural stop; TP1 distance must beat the stop
+distance. There is no 100-pip floor and no 1.8R viability floor. ADR remains a
+context line in the message, not a target cap.
 
-Every candidate still has to clear `min_target_pips = 100`, fit under
-`max_target_adr = 1.5 × ADR`, and pay at least `1.8R`. The plan stores
-`daily_bias` and `daily_line`.
-
-A target is rejected when the nearest level **ahead** of the trade is inside
-`daily_level_buffer × ADR` — default `20%`. This prevents publishing a 100-pip
-target that first has to fight through the prior POC or PDH.
+A level directly ahead inside `daily_level_buffer × ADR` (default 20%) is logged
+as a warning, not treated as a veto.
 
 ### Telegram
 

@@ -16,8 +16,9 @@ Inside the scan:
    daily levels and macro divergence are logged as context, never blockers.
 2. **Stage** — an eligible setup is written to `pending_signals`, not Telegram.
    New hits append to the queue and stack alongside older pending rows.
-   - `ts_utc`, entry, stop, dynamic 100+ pip TP ladder, derived R multiples,
-     features, absorption extreme, and the `daily_line` captured at detection.
+   - `ts_utc`, entry, stop, the 1–3 liquidity-mapped TPs with pool labels and
+     derived R multiples, features, absorption extreme, and the `daily_line`
+     captured at detection.
 3. **Retest** — every live block checks pending rows after 5 minutes.
    - Long: any 15m low at or below the absorption low before confirmation = fakeout.
    - Short: any 15m high at or above the absorption high before confirmation = fakeout.
@@ -28,9 +29,9 @@ Inside the scan:
 5. **Fakeout** — extreme or structural anchor breached: mark `DISCARDED`, record
    a `fakeout` outcome at `-0.5R`, and feed the features to the adaptive engine.
 6. **Grade** — confirmed signals are scored with partial fills: TP1 books its
-   weight and moves the runner to breakeven, TP2-TP4 add their weights, and a
-   pre-TP1 stop is `-1.0R`. This keeps a 100+ pip ladder from being graded as a
-   flat first-target win.
+   weight and moves the runner to breakeven; after TP2 the runner trails the most
+   recent M15 swing; a single final pool trails from the start. A stop before TP1
+   records the actual stop R, not a blanket `-1.0R`.
 
 ## Why the workflow self-dispatches
 

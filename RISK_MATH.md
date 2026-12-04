@@ -79,10 +79,11 @@ STOP | anchor=order_block 1.08320 | stop=1.08045 | buffer=1.5xATR | invalidate=1
 
 ## 4. Target interaction
 
-The structural stop can be wider than the old absorption stop. The target engine
-therefore extends the selected target to `1.8 * stop_distance` when the daily
-ADR cap allows it. If the ADR cap cannot fit 1.8R, the setup is rejected because
-the reward no longer pays for the risk.
+Targets come from the liquidity map, not from a forced R ladder. The structural
+stop still feeds Kelly through `b = final liquidity target R:R`. The only reward
+gate is `TP1 distance > stop distance`; if the nearest pool cannot beat the risk,
+the plan aborts. ADR is context only and does not cap the target anymore.
 
-This is not a circuit breaker. It is the same viability condition expressed
-after the stop has been placed.
+TP1 moves the stop to break-even. After TP2 the stop trails the most recent M15
+swing. A single final-pool plan trails from the first bar. This is not a circuit
+breaker; it is position management after the risk is already defined.
