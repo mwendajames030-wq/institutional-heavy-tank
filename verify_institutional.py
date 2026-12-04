@@ -15,6 +15,7 @@ from risk_manager import (
     MIN_TARGET_RR,
     _structural_stop,
     build_trade_plan,
+    floor_lots,
     quarter_kelly,
     validate_plan,
     volatility_multiplier,
@@ -94,6 +95,11 @@ def main() -> int:
     assert volatility_multiplier(1.60, 1.00)[1] == 0.50
     assert volatility_multiplier(1.30, 1.00)[1] == 0.75
     assert volatility_multiplier(1.00, 1.00)[1] == 1.00
+
+    # Lot step floors, never rounds up: 0.0253 -> 0.02, so risk cannot cross cap.
+    assert abs(floor_lots(0.0253) - 0.02) < 1e-12
+    assert abs(floor_lots(0.0600) - 0.06) < 1e-12
+    assert floor_lots(0.004) == 0.0
 
     plan = build_trade_plan(setup, df, daily_df=_daily())
     assert plan is not None and validate_plan(plan)

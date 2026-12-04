@@ -281,6 +281,13 @@ def volatility_multiplier(
     return ratio, 1.0
 
 
+def floor_lots(raw_lots: float, step: float = 0.01) -> float:
+    """Round down to the broker lot step so sizing never breaches the risk cap."""
+    if raw_lots <= 0 or step <= 0:
+        return 0.0
+    return math.floor(float(raw_lots) / step) * step
+
+
 def _structural_stop(
     setup: Setup,
     entry: float,
@@ -563,7 +570,7 @@ def build_trade_plan(
     raw_lots = risk_amount / (stop_distance * value_per_unit) if stop_distance else 0.0
     # Broker lot step is 0.01. Floor instead of round so the final risk can
     # never cross the Kelly / hard cap because of position rounding.
-    lots = max(math.floor(raw_lots * 100.0) / 100.0, 0.0)
+    lots = floor_lots(raw_lots)
     if lots <= 0:
         log.info("%s: sized to %.4f lots - below broker minimum, skipping", setup.symbol, raw_lots)
         return None
