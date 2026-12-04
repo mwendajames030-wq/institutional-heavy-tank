@@ -144,8 +144,7 @@ All knobs live in `config.py` and are overridable via `.env`:
 |---|---|
 | `DRY_RUN=true` | Emit signals only, never place live orders (default). |
 | `ACCOUNT_BALANCE` | Equity used for lot sizing when MT5 is absent. |
-| `MAX_RISK_PER_TRADE` | Fraction of equity risked per idea (default `0.005`). |
-| `MAX_DAILY_LOSS` | Daily circuit breaker (default `0.02`). |
+| `MAX_RISK_PER_TRADE` | Hard cap on equity risked per idea (default `0.005`). |
 | `MIN_TARGET_PIPS` | First TP / target floor (default `100`). |
 | `MIN_TARGET_RR` | Target viability floor (default `1.8R`). |
 | `DAILY_LEVEL_BUFFER` | Veto a target running into a level inside this fraction of ADR (default `0.20`). |
@@ -178,9 +177,15 @@ EURUSD  •  BUY  •  15m
 
 ## Safety model
 
-- **Hard risk cap.** Sizing is derived from stop distance × contract value; the
-  `validate_plan` gate rejects anything above `max_risk_per_trade`.
-- **Daily halt.** After `-max_daily_loss` the loop stops emitting and alerts.
+- **Quarter Kelly sizing.** Base risk is `0.25 * f*`, where
+  `f* = (b*p - q) / b`. If `p < 40%` or the edge is negative, size is zero.
+- **ATR volatility targeting.** Position size is cut to 75% at `1.25x` the
+  20-period average ATR and to 50% at `1.5x`.
+- **Structural stops.** The stop sits beyond the recent M15 order block, sweep
+  extreme, or absorption extreme, plus a `1.5 * ATR(14)` buffer. A close back
+  through the structural anchor invalidates the pending trade.
+- **Hard risk cap.** `validate_plan` rejects anything above
+  `max_risk_per_trade` after sizing.
 - **Deduplication.** Identical `(symbol, direction)` signals are suppressed for
   60 minutes.
 - **Dry-run default.** `DRY_RUN=true` until explicitly disabled.

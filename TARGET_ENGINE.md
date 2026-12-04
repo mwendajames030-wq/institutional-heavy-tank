@@ -12,8 +12,10 @@ The target engine therefore starts in **price space**, not R space:
 
 1. Project a realistic target from structure, value, and daily range.
 2. Require at least 100 pips of distance.
-3. Derive the R multiples from that target and stop.
-4. Build the TP ladder inside the target.
+3. Lift the target to the 1.8R viability floor when a structural stop is wider
+   than the old absorption stop, as long as the ADR cap allows it.
+4. Derive the R multiples from that target and stop.
+5. Build the TP ladder inside the target.
 
 ## Four target references
 
@@ -64,10 +66,15 @@ adr_target    = entry ± (0.80 * remaining_adr)
 |---|---:|---|
 | Minimum target | 100 pips | User requirement |
 | Maximum target | 1.5x daily ADR | Do not project fantasy distance |
-| Minimum target R | 1.8R | The target must pay for the stop |
+| Minimum target R | 1.8R | The target must pay for the structural stop |
 | Minimum TP1 | 100 pips or 1R | First partial cannot be sub-100 pips |
 | Minimum ADR room | 35% | No late chasing after the daily move |
 | Ladder span | 1.3x pip floor | TP1 needs room above it for TP2-TP4 |
+
+If the selected context target is closer than `1.8 × stop_distance`, the engine
+extends it to exactly the 1.8R floor when the ADR cap has room. If the cap cannot
+fit 1.8R, the plan is aborted. The stop itself is structural: the recent M15
+order block, sweep extreme, or absorption extreme plus a `1.5 × ATR(14)` buffer.
 
 If the ADR cap cannot fit a 100+ pip ladder, the symbol is skipped. That is why
 quiet pairs (EUR/CHF, EUR/GBP) will produce fewer signals than GBP/JPY, gold,

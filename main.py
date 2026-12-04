@@ -14,7 +14,8 @@ new absorption.
 
 Everything is side-effect-guarded:
     * `DRY_RUN=true` (default) emits signals but never places live orders.
-    * A daily loss circuit-breaker halts new ideas after -max_daily_loss.
+    * No daily-loss circuit breaker: position size is scaled by the math
+      (Quarter Kelly x ATR volatility targeting) rather than switched off.
     * Signals are de-duplicated per (symbol, direction) for a cool-down window so
       a single stale setup cannot spam the channel.
 
@@ -54,7 +55,7 @@ from data_feed import get_macro_snapshot, get_ohlcv
 from order_flow import analyse_flow
 from risk_manager import build_trade_plan, pips_between, pip_size, validate_plan
 from scanner import atr, scan_for_absorption, setup_features
-from telegram_notifier import send_alert, send_trade_signal
+from telegram_notifier import send_trade_signal
 
 log = logging.getLogger("heavy_tank")
 
@@ -337,22 +338,6 @@ class Store:
         age = (datetime.now(timezone.utc) - ts).total_seconds() / 60.0
         return age < minutes
 
-    def daily_realised_pct(self, balance: float) -> float:
-        """Sum of resolved-trade P&L today, as a % of balance (best effort)."""
-        today = datetime.now(timezone.utc).date().isoformat()
-        rows = self.conn.execute(
-            "SELECT lots, entry, stop_loss, outcome FROM signals WHERE resolved_ts LIKE ?",
-            (today + "%",),
-        ).fetchall()
-        pnl = 0.0
-        for r in rows:
-            if r["outcome"] != "win":
-                # Conservative: unresolved/loss counts the risk, wins count +2R.
-                continue
-            risk = abs(r["entry"] - r["stop_loss"]) * (r["lots"] or 0)
-            pnl += 2 * risk
-        return pnl / balance * 100.0 if balance else 0.0
-
     def close(self) -> None:
         self.conn.close()
 
@@ -603,7 +588,20 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
     except (TypeError, ValueError):
         features = {}
 
-    if breached:
+    invalidation = float(features.get("invalidation_level", 0.0) or 0.0)
+    structure_breached = False
+    if invalidation > 0:
+        closes = bars["close"].astype(float)
+        if long:
+            structure_breached = bool((closes < invalidation - 1e-12).any())
+        else:
+            structure_breached = bool((closes > invalidation + 1e-12).any())
+
+    if breached or structure_breached:
+        if structure_breached and not breached:
+            reason = f"close beyond structural anchor {invalidation:.5f}"
+        else:
+            reason = f"absorption extreme {extreme:.5f} breached"
         try:
             engine.update(features, PENDING_FAKEOUT_R, symbol=row["symbol"])
         except Exception as exc:  # noqa: BLE001
@@ -615,16 +613,15 @@ def _confirm_pending_row(store: Store, engine: AdaptiveEngine, row, df, dry_run:
             r_multiple=PENDING_FAKEOUT_R,
             features=features,
             signal_id=None,
-            notes=f"absorption extreme {extreme:.5f} breached before 5m confirmation",
+            notes=f"{reason} before 5m confirmation",
         )
         store.resolve_pending(
             int(row["id"]), "DISCARDED",
-            f"fakeout: extreme {extreme:.5f} breached after {elapsed_min:.1f} min",
+            f"fakeout: {reason} after {elapsed_min:.1f} min",
         )
         log.info(
-            "PENDING DISCARDED | %s %s | extreme %.5f breached after %.1f min | "
-            "engine_updates=%d",
-            row["symbol"], row["direction"], extreme, elapsed_min, engine.updates,
+            "PENDING DISCARDED | %s %s | %s after %.1f min | engine_updates=%d",
+            row["symbol"], row["direction"], reason, elapsed_min, engine.updates,
         )
         return "discarded"
 
@@ -814,15 +811,6 @@ def scan_for_new_setups(
     """
     emitted: list[dict] = []
 
-    # Circuit breaker: keep scanning for visibility, but do not queue new risk.
-    daily_loss = store.daily_realised_pct(cfg.account_balance)
-    halted = daily_loss <= -cfg.risk.max_daily_loss * 100
-    if halted:
-        msg = f"Daily loss halt ({daily_loss:+.2f}%) - no new signals today"
-        log.warning(msg)
-        store.log_event("warn", msg)
-        send_alert(msg)
-
     macro = get_macro_snapshot()
     log.info("SCAN START | %d symbols | timeframe=%s", len(cfg.symbols), cfg.timeframe)
     log.info("Macro snapshot: %s", macro)
@@ -857,10 +845,6 @@ def scan_for_new_setups(
                 symbol, setup.direction, setup.absorption.extreme, setup.score,
             )
 
-            if halted:
-                log.info("%s: daily loss halt - setup not queued", symbol)
-                continue
-
             # Session gate is an entry gate, not a scanner gate. The scan above
             # already ran; outside a kill zone the setup is observed but not
             # added to the confirmation queue.
@@ -873,7 +857,12 @@ def scan_for_new_setups(
 
             flow = analyse_flow(df)
             plan = build_trade_plan(
-                setup, df, cfg.risk, cfg.account_balance, daily_df=daily_df
+                setup,
+                df,
+                cfg.risk,
+                cfg.account_balance,
+                daily_df=daily_df,
+                win_rate=setup.confidence,
             )
             if plan is None or not validate_plan(plan, cfg.risk):
                 log.info("%s: rejected at risk stage", symbol)
@@ -894,6 +883,16 @@ def scan_for_new_setups(
 
             reasoning = "; ".join(setup.notes)
             features = setup_features(setup, flow, macro)
+            features.update(
+                {
+                    "invalidation_level": plan.invalidation_level,
+                    "invalidation_is_ob": 1.0 if plan.stop_anchor_kind == "order_block" else 0.0,
+                    "stop_anchor": plan.stop_anchor,
+                    "atr_ratio": plan.vol_ratio,
+                    "kelly_p": plan.kelly_p,
+                    "kelly_quarter": plan.kelly_quarter,
+                }
+            )
             daily_line = plan.daily_line
             if setup.daily_opposed:
                 warning = "Macro Warning: Trading against Daily Bias"

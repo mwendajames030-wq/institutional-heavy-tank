@@ -88,11 +88,21 @@ class RiskConfig:
     1:2 / 1:3 / 1:4.
     """
 
-    max_risk_per_trade: float = 0.005      # 0.5% of equity per idea
-    max_daily_loss: float = 0.02           # halt after -2% on the day
+    max_risk_per_trade: float = 0.005      # hard cap: 0.5% of equity per idea
     max_open_positions: int = 3
     atr_period: int = 14
-    atr_sl_buffer: float = 0.25            # SL placed 0.25*ATR beyond the sweep wick
+    atr_stop_buffer: float = 1.5           # SL = structure +/- 1.5*ATR
+
+    # --- Quarter Kelly ----------------------------------------------------- #
+    kelly_fraction: float = 0.25           # quarter Kelly
+    kelly_min_win_rate: float = 0.40       # p below 40% => size 0
+
+    # --- ATR volatility targeting ----------------------------------------- #
+    vol_lookback: int = 20                 # 20-period average ATR
+    vol_expansion_ratio: float = 1.50      # current ATR >= 1.5x average
+    vol_expansion_cut: float = 0.50        # cut size in half
+    vol_mid_ratio: float = 1.25            # 1.25x average => mild cut
+    vol_mid_cut: float = 0.75
 
     # --- target engine ---------------------------------------------------- #
     min_target_pips: float = 100.0         # 100+ pips per published idea
@@ -189,7 +199,6 @@ def load_settings() -> Settings:
 
     risk = RiskConfig(
         max_risk_per_trade=_env_float("MAX_RISK_PER_TRADE", RiskConfig.max_risk_per_trade),
-        max_daily_loss=_env_float("MAX_DAILY_LOSS", RiskConfig.max_daily_loss),
         min_rr=_env_float("MIN_RR", RiskConfig.min_rr),
         min_target_pips=_env_float("MIN_TARGET_PIPS", RiskConfig.min_target_pips),
         min_target_rr=_env_float("MIN_TARGET_RR", RiskConfig.min_target_rr),

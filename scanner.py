@@ -113,6 +113,7 @@ class Setup:
     pattern: str = "Absorption + VWAP Bias"
     confidence: float = 0.0
     daily: DailyContext | None = None
+    order_blocks: list[Zone] = field(default_factory=list)
 
     @property
     def daily_aligned(self) -> bool:
@@ -716,6 +717,7 @@ def scan_symbol(
         notes=notes,
         pattern=core_label,
         daily=daily,
+        order_blocks=obs,
     )
 
     if daily is not None and daily.bias != "neutral" and daily.bias != bias:

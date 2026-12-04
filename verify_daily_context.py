@@ -165,12 +165,14 @@ def main() -> int:
     assert features["daily_aligned"] == 1.0
     assert "daily_level_confluence" in features
 
-    # Target engine: an eligible prior-day level beats the generic projections.
+    # Target engine: daily context still supplies the level; the structural
+    # stop may extend the final target to the 1.8R viability floor.
     plan = build_trade_plan(setup, _setup_frame(), daily_df=_risk_daily())
     assert plan is not None and validate_plan(plan)
     assert plan.daily_bias == "bullish"
     assert "BULLISH BIAS" in plan.daily_line
-    assert "PDH" in plan.target_label, plan.target_label
+    assert "PDH" in plan.target_label or "Viability" in plan.target_label, plan.target_label
+    assert plan.target_price >= setup.daily.pdh - 1e-9, plan.target_price
 
     # A daily level sitting directly ahead is context only; it must not veto.
     blocked = _context(prior_vah=1.0015)

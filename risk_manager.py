@@ -3,19 +3,21 @@ risk_manager.py
 ===============
 Institutional risk armor.
 
-Stops sit beyond the absorption candle extreme plus an ATR buffer. Targets are
-not a fixed 1:2 / 1:3 ladder any more. Every plan projects a volatility-first
-target from three independent references:
+Stops are structural, not fixed-pip. The engine anchors the stop beyond the
+recent M15 order block or the liquidity sweep extreme, then adds a 1.5x ATR(14)
+buffer. A close back through the structural anchor invalidates the pending trade
+before the buffered stop is reached.
 
-    1. Daily structure  - nearest confirmed swing beyond the entry.
-    2. Value-area edge   - VAH/VAL, extended by one value-area width when price
-                           has already accepted outside the value area.
-    3. ADR projection    - a fraction of the remaining average daily range.
+Sizing is Quarter Kelly with ATR volatility targeting:
 
-The winner must be at least 100 pips away (asset-adjusted) and no further than
-1.5x daily ADR. The four take-profits are fractions of that dynamic target, so
-their R multiples move with the instrument instead of being hard-coded.
+    f* = (b * p - q) / b                  b = target R:R, p = win probability
+    quarter = 0.25 * f*
+    risk = min(max_risk_per_trade, quarter) * volatility_multiplier
 
+If p < 40% or f* <= 0, size goes to zero. If current ATR is 1.5x its 20-period
+average, size is halved; at 1.25x it is cut to 75%.
+
+Targets remain volatility-first and at least 100 pips away (asset-adjusted).
 Contract sizes are broker conventions, not opinions:
     * FX majors      : 100,000 base units  => $10 per pip per standard lot.
     * JPY pairs      : pip = 0.01.
@@ -74,6 +76,21 @@ class TradePlan:
     daily_bias: str = "neutral"
     daily_line: str = ""
     comment: str = ""
+
+    # --- structural stop metadata --- #
+    stop_anchor: float = 0.0
+    stop_anchor_kind: str = "absorption"
+    invalidation_level: float = 0.0
+
+    # --- Quarter Kelly / volatility targeting metadata --- #
+    kelly_p: float = 0.0
+    kelly_f: float = 0.0
+    kelly_quarter: float = 0.0
+    risk_fraction: float = 0.0
+    atr_now: float = 0.0
+    atr_avg: float = 0.0
+    vol_ratio: float = 1.0
+    vol_mult: float = 1.0
 
     @property
     def rr_to_first(self) -> float:
@@ -229,17 +246,111 @@ def _normalise_weights(weights: tuple[float, ...], count: int) -> list[float]:
     return [w / total for w in raw]
 
 
+def quarter_kelly(
+    win_rate: float,
+    reward_risk: float,
+    fraction: float = 0.25,
+    min_win_rate: float = 0.40,
+) -> tuple[float, float, float]:
+    """Return (p, f*, quarter_f*). Zero size when p < floor or edge is negative."""
+    p = max(0.0, min(1.0, float(win_rate)))
+    q = 1.0 - p
+    b = max(float(reward_risk), 1e-9)
+    f_star = (b * p - q) / b
+    if p < min_win_rate or f_star <= 0:
+        return p, f_star, 0.0
+    return p, f_star, max(0.0, fraction * f_star)
+
+
+def volatility_multiplier(
+    atr_now: float,
+    atr_avg: float,
+    expansion_ratio: float = 1.50,
+    expansion_cut: float = 0.50,
+    mid_ratio: float = 1.25,
+    mid_cut: float = 0.75,
+) -> tuple[float, float]:
+    """Return (current/average ATR ratio, position-size multiplier)."""
+    if atr_now <= 0 or atr_avg <= 0 or not math.isfinite(atr_now):
+        return 1.0, 1.0
+    ratio = float(atr_now) / float(atr_avg)
+    if ratio >= expansion_ratio:
+        return ratio, expansion_cut
+    if ratio >= mid_ratio:
+        return ratio, mid_cut
+    return ratio, 1.0
+
+
+def _structural_stop(
+    setup: Setup,
+    entry: float,
+    long: bool,
+    atr_val: float,
+    cfg: RiskConfig,
+) -> tuple[float, float, str, float]:
+    """Anchor the stop beyond the recent M15 OB, sweep extreme, or absorption.
+
+    Returns (stop_price, stop_anchor, anchor_kind, invalidation_level).
+
+    The stop is placed beyond the *lowest* supporting structure for longs and
+    the *highest* for shorts, then buffered by ATR. The invalidation level is
+    the order-block boundary itself when one exists, so a close back through
+    that block kills the pending idea before the buffered stop is tagged.
+    """
+    obs = [
+        z
+        for z in setup.order_blocks
+        if z.kind == "ob"
+        and not getattr(z, "mitigated", False)
+        and z.direction == setup.bias
+    ]
+
+    ob_anchor: float | None = None
+    if long:
+        candidates = [z for z in obs if float(z.bottom) < entry]
+        if candidates:
+            recent = max(candidates, key=lambda z: (z.formed_at, float(z.bottom)))
+            ob_anchor = float(recent.bottom)
+    else:
+        candidates = [z for z in obs if float(z.top) > entry]
+        if candidates:
+            recent = max(candidates, key=lambda z: (z.formed_at, float(z.top)))
+            ob_anchor = float(recent.top)
+
+    levels = [float(setup.absorption.extreme)]
+    if setup.sweep is not None:
+        levels.append(float(setup.sweep.extreme))
+
+    if ob_anchor is not None:
+        levels.append(ob_anchor)
+        kind = "order_block"
+        invalidation = ob_anchor
+    elif setup.sweep is not None:
+        kind = "liquidity_sweep"
+        invalidation = float(setup.sweep.extreme)
+    else:
+        kind = "absorption"
+        invalidation = float(setup.absorption.extreme)
+
+    anchor = min(levels) if long else max(levels)
+    buffer = cfg.atr_stop_buffer * atr_val
+    stop = anchor - buffer if long else anchor + buffer
+    return stop, anchor, kind, invalidation
+
+
 def build_trade_plan(
     setup: Setup,
     df: pd.DataFrame,
     cfg: RiskConfig | None = None,
     balance: float | None = None,
     daily_df: pd.DataFrame | None = None,
+    win_rate: float | None = None,
 ) -> TradePlan | None:
     """
     Build an institutional plan:
 
-        stop   = absorption extreme +/- ATR buffer
+        stop   = recent M15 order block / sweep extreme +/- 1.5*ATR
+        size   = Quarter Kelly, capped, then ATR volatility-targeted
         target = max(100 pips, structure / value-area / ADR projection)
         TPs    = fractions of the dynamic target, not fixed R multiples
         abort  = target below 100 pips, below 1.8R, or beyond 1.5x ADR
@@ -247,20 +358,24 @@ def build_trade_plan(
     cfg = cfg or settings.risk
     balance = balance or settings.account_balance
 
-    atr_val = float(atr(df, cfg.atr_period).iloc[-1])
+    atr_series = atr(df, cfg.atr_period)
+    atr_val = float(atr_series.iloc[-1])
     if atr_val <= 0:
         return None
+    atr_avg = float(atr_series.tail(cfg.vol_lookback).mean())
 
     long = setup.direction == "long"
-    buffer = cfg.atr_sl_buffer * atr_val
-    if long:
-        stop = setup.absorption.extreme - buffer
-        stop_distance = setup.entry - stop
-    else:
-        stop = setup.absorption.extreme + buffer
-        stop_distance = stop - setup.entry
+    stop, stop_anchor, stop_anchor_kind, invalidation_level = _structural_stop(
+        setup, setup.entry, long, atr_val, cfg
+    )
+    stop_distance = (setup.entry - stop) if long else (stop - setup.entry)
     if stop_distance <= 0:
         return None
+    log.info(
+        "%s: STOP | anchor=%s %.5f | stop=%.5f | buffer=%.1fxATR | invalidate=%.5f",
+        setup.symbol, stop_anchor_kind, stop_anchor, stop,
+        cfg.atr_stop_buffer, invalidation_level,
+    )
 
     daily = daily_df if daily_df is not None else _daily_frame(setup.symbol)
     daily_vp = volume_profile(daily) if daily is not None and not daily.empty else None
@@ -355,6 +470,22 @@ def build_trade_plan(
         target_source = "100+ Pip Ladder"
     target_label = target_source
 
+    # A structural stop can be wider than the old absorption stop. Keep the
+    # 1.8R viability floor by extending the target in the same direction when
+    # the ADR cap allows it; otherwise the setup is genuinely too compressed.
+    min_rr_dist = cfg.min_target_rr * stop_distance
+    if target_dist < min_rr_dist:
+        if min_rr_dist > max_dist + 1e-12:
+            log.info(
+                "%s: structural stop needs %.1fR but ADR cap is only %.0f pips - aborting",
+                setup.symbol, cfg.min_target_rr, max_dist / pip,
+            )
+            return None
+        target_dist = min_rr_dist
+        target = setup.entry + target_dist if long else setup.entry - target_dist
+        target_source = f"{cfg.min_target_rr:.1f}R Viability"
+        target_label = target_source
+
     target_pips = target_dist / pip
     if target_pips + 1e-6 < cfg.min_target_pips:
         log.info(
@@ -403,7 +534,31 @@ def build_trade_plan(
         log.info("%s: TP ladder does not reach %.0f pips - aborting", setup.symbol, cfg.min_target_pips)
         return None
 
-    risk_amount = balance * cfg.max_risk_per_trade
+    p_input = float(win_rate) if win_rate is not None else float(setup.confidence or 0.55)
+    kelly_p, kelly_f, kelly_quarter = quarter_kelly(
+        p_input,
+        target_rr,
+        cfg.kelly_fraction,
+        cfg.kelly_min_win_rate,
+    )
+    if kelly_quarter <= 0:
+        log.info(
+            "%s: KELLY ZERO | p=%.3f f*=%.3f quarter=%.3f | p below %.0f%% or no edge",
+            setup.symbol, kelly_p, kelly_f, kelly_quarter,
+            cfg.kelly_min_win_rate * 100.0,
+        )
+        return None
+
+    risk_fraction = min(cfg.max_risk_per_trade, kelly_quarter)
+    vol_ratio, vol_mult = volatility_multiplier(
+        atr_val,
+        atr_avg,
+        cfg.vol_expansion_ratio,
+        cfg.vol_expansion_cut,
+        cfg.vol_mid_ratio,
+        cfg.vol_mid_cut,
+    )
+    risk_amount = balance * risk_fraction * vol_mult
     value_per_unit = _value_per_price_unit(setup.symbol, setup.entry)
     raw_lots = risk_amount / (stop_distance * value_per_unit) if stop_distance else 0.0
     lots = max(round(raw_lots, 2), 0.0)
@@ -412,13 +567,22 @@ def build_trade_plan(
         return None
 
     risk_pct = (lots * stop_distance * value_per_unit) / balance * 100.0
+    log.info(
+        "%s: SIZE | p=%.3f f*=%.3f quarter=%.4f cap=%.4f vol=%.2fx mult=%.2f "
+        "budget=$%.2f lots=%.2f risk=%.3f%%",
+        setup.symbol, kelly_p, kelly_f, kelly_quarter, risk_fraction,
+        vol_ratio, vol_mult, risk_amount, lots, risk_pct,
+    )
     daily_bias = ctx.bias if ctx is not None else "neutral"
     daily_line = ctx.telegram_line() if ctx is not None else ""
     comment = (
         f"pip_size={pip:g}; target={target_source}; ADR={adr_val / pip:.0f} pips; "
         f"target={target_pips:.0f} pips; daily_bias={daily_bias}; "
         f"daily POC={vp.poc:.5f} VAH={vp.vah:.5f} VAL={vp.val:.5f}; "
-        f"risk ${risk_amount:,.2f} ({cfg.max_risk_per_trade * 100:.2f}% cap)"
+        f"kelly_p={kelly_p:.3f} kelly_f={kelly_f:.3f} quarter={kelly_quarter:.4f}; "
+        f"atr_ratio={vol_ratio:.2f} vol_mult={vol_mult:.2f}; "
+        f"stop_anchor={stop_anchor_kind} {stop_anchor:.5f}; "
+        f"risk ${risk_amount:,.2f} ({risk_fraction * 100:.2f}% Kelly cap)"
     )
 
     return TradePlan(
@@ -445,6 +609,17 @@ def build_trade_plan(
         daily_bias=daily_bias,
         daily_line=daily_line,
         comment=comment,
+        stop_anchor=stop_anchor,
+        stop_anchor_kind=stop_anchor_kind,
+        invalidation_level=invalidation_level,
+        kelly_p=kelly_p,
+        kelly_f=kelly_f,
+        kelly_quarter=kelly_quarter,
+        risk_fraction=risk_fraction,
+        atr_now=atr_val,
+        atr_avg=atr_avg,
+        vol_ratio=vol_ratio,
+        vol_mult=vol_mult,
     )
 
 

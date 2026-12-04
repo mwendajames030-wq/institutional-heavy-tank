@@ -21,10 +21,12 @@ Inside the scan:
 3. **Retest** — every live block checks pending rows after 5 minutes.
    - Long: any 15m low at or below the absorption low before confirmation = fakeout.
    - Short: any 15m high at or above the absorption high before confirmation = fakeout.
+   - Structural invalidation: a 15m close back through the stored order-block /
+     sweep anchor discards the row even if the wick never tagged the buffered stop.
 4. **Confirm** — retest held for 5+ minutes: publish the JTECH confirmed message,
    insert an `OPEN` row in `signals`, mark the pending row `CONFIRMED`.
-5. **Fakeout** — extreme breached: mark `DISCARDED`, record a `fakeout` outcome at
-   `-0.5R`, and feed the features to the adaptive engine.
+5. **Fakeout** — extreme or structural anchor breached: mark `DISCARDED`, record
+   a `fakeout` outcome at `-0.5R`, and feed the features to the adaptive engine.
 6. **Grade** — confirmed signals are scored with partial fills: TP1 books its
    weight and moves the runner to breakeven, TP2-TP4 add their weights, and a
    pre-TP1 stop is `-1.0R`. This keeps a 100+ pip ladder from being graded as a

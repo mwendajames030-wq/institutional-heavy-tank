@@ -9,9 +9,17 @@ import numpy as np
 import pandas as pd
 
 from adaptive import AdaptiveEngine
+from config import RiskConfig
 from main import Store, _confirm_pending_row, resolve_open_signals
-from risk_manager import MIN_TARGET_RR, build_trade_plan, validate_plan
-from scanner import detect_absorption, macro_diverges, scan_symbol
+from risk_manager import (
+    MIN_TARGET_RR,
+    _structural_stop,
+    build_trade_plan,
+    quarter_kelly,
+    validate_plan,
+    volatility_multiplier,
+)
+from scanner import Zone, atr, detect_absorption, macro_diverges, scan_symbol
 
 
 def _frame(n: int = 120) -> pd.DataFrame:
@@ -74,12 +82,41 @@ def main() -> int:
     blocked, _ = macro_diverges("EURUSD=X", "long", {"DXY_pct": 0.4})
     assert blocked, "rising DXY must veto a long EURUSD"
 
+    # Quarter Kelly: p < 40% or negative edge => zero size.
+    assert quarter_kelly(0.39, 2.0)[2] == 0.0
+    assert quarter_kelly(0.30, 3.0)[2] == 0.0
+    p, f_star, quarter = quarter_kelly(0.60, 2.0)
+    assert abs(p - 0.60) < 1e-12
+    assert abs(f_star - 0.40) < 1e-12
+    assert abs(quarter - 0.10) < 1e-12
+
+    # ATR volatility targeting: 1.5x => half size, 1.25x => 75%.
+    assert volatility_multiplier(1.60, 1.00)[1] == 0.50
+    assert volatility_multiplier(1.30, 1.00)[1] == 0.75
+    assert volatility_multiplier(1.00, 1.00)[1] == 1.00
+
     plan = build_trade_plan(setup, df, daily_df=_daily())
     assert plan is not None and validate_plan(plan)
     assert plan.runway_rr >= MIN_TARGET_RR
     assert plan.target_pips >= 100.0 - 1e-6
     assert all(tp.pips >= 100.0 - 1e-6 for tp in plan.take_profits)
     assert len({round(tp.rr, 2) for tp in plan.take_profits}) == 4, "TP ladder is fixed-R"
+    assert plan.kelly_quarter > 0 and 0 < plan.risk_fraction <= 0.005
+    assert plan.vol_mult in (0.50, 0.75, 1.00)
+
+    # Structural stop: recent M15 OB boundary invalidates the idea; the stop
+    # sits beyond the supporting structure with a 1.5*ATR buffer.
+    atr_val = float(atr(df).iloc[-1])
+    ob = Zone("ob", "bullish", 1.0006, 0.9997, 118)
+    setup.order_blocks = [ob]
+    stop, anchor, kind, invalidation = _structural_stop(
+        setup, setup.entry, True, atr_val, RiskConfig()
+    )
+    assert kind == "order_block"
+    assert abs(invalidation - ob.bottom) < 1e-12
+    assert stop < anchor
+    assert stop <= ob.bottom - 1.5 * atr_val + 1e-9
+    setup.order_blocks = []
 
     # Target too close -> abort.
     thin = _daily().copy()
@@ -164,6 +201,26 @@ def main() -> int:
             "SELECT status FROM pending_signals WHERE id=?", (pid2,)
         ).fetchone()[0] == "DISCARDED"
         assert pstore.all_outcomes()[-1]["outcome"] == "fakeout"
+
+        # A close back through the order-block boundary invalidates even when
+        # the wick has not tagged the buffered stop or the absorption extreme.
+        pid3 = pstore.log_pending(
+            symbol="EURUSD=X", direction="long", timeframe="15m", entry=1.002,
+            stop_loss=0.995, take_profits=[1.008, 1.011, 1.014, 1.017],
+            tp_rrs=[2, 3, 4, 5], lots=0.1, risk_pct=0.5, score=80, confidence=0.7,
+            reasoning="verify", setup_type="Institutional Absorption",
+            features={"score": 0.7, "invalidation_level": 1.004},
+            extreme=1.0, trigger_price=1.002,
+            session_label="London", insight="verify",
+        )
+        pstore.conn.execute("UPDATE pending_signals SET ts_utc=? WHERE id=?", (old, pid3))
+        pstore.conn.commit()
+        prow3 = pstore.conn.execute("SELECT * FROM pending_signals WHERE id=?", (pid3,)).fetchone()
+        assert _confirm_pending_row(pstore, pengine, prow3, calm, True) == "discarded"
+        reason = pstore.conn.execute(
+            "SELECT notes FROM pending_signals WHERE id=?", (pid3,)
+        ).fetchone()[0]
+        assert "structural anchor" in reason, reason
 
     # Continuous scan: run_pass must scan and confirm on every pass, even when
     # the pending queue is empty. The scanner is never gated by the queue.
